@@ -105,6 +105,10 @@ def _arbre_avec_recette_epinglee(racine: Path) -> Path:
     """
     (racine / "scripts").mkdir()
     (racine / "recipes").mkdir()
+    (racine / "welcome").mkdir()
+    # Le script lit Version: du spec avant d'atteindre la couture.
+    (racine / "welcome" / "welcome.spec").write_text(
+        (REPO_ROOT / "welcome" / "welcome.spec").read_text())
     copie = racine / "scripts" / BUILD_RPM.name
     copie.write_text(BUILD_RPM.read_text())
     (racine / "recipes" / "_base.yml").write_text((RECIPES_DIR / "_base.yml").read_text())
