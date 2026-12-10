@@ -11,11 +11,15 @@ distingue cette cause d'une autre.
 
 Le piege de la correction, et la raison de ce fichier : deriver du socle PARTAGE
 (recipes/_base.yml) parait juste et ne l'est pas. BlueBuild n'herite pas ce
-fichier — il est « a dupliquer dans chaque recipe » — et bf-surface est epinglee
-`image-version: "43"` pendant que bf et factice suivent `latest` (Fedora 45).
-Deriver du socle aurait bati le RPM en fc45 pour bf-surface aussi : la panne
-aurait change d'image au lieu d'etre corrigee, et elle serait tombee sur la
-seule des trois qui publiait encore.
+fichier — il est « a dupliquer dans chaque recipe » — et bf-surface etait alors
+epinglee `image-version: "43"` pendant que bf et factice suivaient `latest`
+(Fedora 45). Deriver du socle aurait bati le RPM en fc45 pour bf-surface aussi :
+la panne aurait change d'image au lieu d'etre corrigee, et elle serait tombee
+sur la seule des trois qui publiait encore.
+
+Depuis le 2026-12-10 (#28269), plus aucune recette n'est epinglee. L'essai qui
+le gardait joue donc sur une copie de travail ou une recette l'est : le jour ou
+une recette se re-epingle, l'invariant tient deja.
 
 Stdlib seulement, comme le reste de scripts/tests/.
 """
@@ -23,6 +27,7 @@ Stdlib seulement, comme le reste de scripts/tests/.
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -91,22 +96,59 @@ def test_chaque_recette_derive_sa_propre_image_de_base():
         )
 
 
-def test_une_recette_epinglee_ne_retombe_pas_sur_le_socle_partage():
-    """bf-surface aujourd'hui : epinglee 43 pendant que le socle dit latest.
+def _arbre_avec_recette_epinglee(racine: Path) -> Path:
+    """Copie minimale du depot : le script, le socle, et une recette epinglee.
 
-    Si plus aucune recette ne diverge du socle, le test ne mesure plus rien et
-    le dit, plutot que de passer pour la mauvaise raison.
+    REPO_ROOT est derive de l'emplacement du script : la copie lit donc SES
+    recettes, comme le vrai depot lit les siennes. La recette epinglee est bf.yml
+    avec une balise qui diverge du socle, exactement la forme qu'avait bf-surface.
     """
+    (racine / "scripts").mkdir()
+    (racine / "recipes").mkdir()
+    (racine / "welcome").mkdir()
+    # Le script lit Version: du spec avant d'atteindre la couture.
+    (racine / "welcome" / "welcome.spec").write_text(
+        (REPO_ROOT / "welcome" / "welcome.spec").read_text())
+    copie = racine / "scripts" / BUILD_RPM.name
+    copie.write_text(BUILD_RPM.read_text())
+    (racine / "recipes" / "_base.yml").write_text((RECIPES_DIR / "_base.yml").read_text())
     socle = _champ(RECIPES_DIR / "_base.yml", "image-version")
-    divergentes = [r for r in _tenants() if _champ(r, "image-version") != socle]
-    assert divergentes, (
-        "aucune recette ne diverge du socle : ce test ne discrimine plus rien. "
-        "Le garder exige une recette epinglee (bf-surface l'etait en 2026-11)."
-    )
-    for recipe in divergentes:
-        vu = _lire(_dire_socle(recipe.stem).stdout)
-        assert vu["version"] == _champ(recipe, "image-version") != socle, (
-            f"{recipe.stem} est epinglee mais le rebond demande {vu['version']}"
+    balise = "43" if socle != "43" else "44"
+    bf = (RECIPES_DIR / "bf.yml").read_text()
+    epinglee, n = re.subn(r"^image-version:.*$", f'image-version: "{balise}"', bf,
+                          count=1, flags=re.MULTILINE)
+    assert n == 1, "bf.yml n'a pas de ligne image-version a epingler"
+    (racine / "recipes" / "epinglee.yml").write_text(epinglee)
+    return copie
+
+
+def test_une_recette_epinglee_ne_retombe_pas_sur_le_socle_partage():
+    """Une recette epinglee demande SA balise, pas celle du socle partage.
+
+    bf-surface l'etait jusqu'au 2026-12-10 ; aucune ne l'est plus. On joue donc
+    la couture sur une copie de travail qui en porte une, pour que l'essai
+    discrimine encore au lieu de passer pour la mauvaise raison.
+    """
+    with tempfile.TemporaryDirectory() as d:
+        racine = Path(d)
+        copie = _arbre_avec_recette_epinglee(racine)
+        socle = _champ(racine / "recipes" / "_base.yml", "image-version")
+        demandee = _champ(racine / "recipes" / "epinglee.yml", "image-version")
+        assert demandee != socle, "la copie de travail doit porter une recette divergente"
+        env = dict(os.environ)
+        for k in ("BLUEFOX_RPM_RECETTE", "BLUEFOX_RPM_FEDORA_TAG"):
+            env.pop(k, None)
+        env["BLUEFOX_RPM_DIRE_SOCLE"] = "1"
+        env["SLUG"] = "epinglee"
+        r = subprocess.run(["bash", str(copie)], cwd=racine, env=env,
+                           capture_output=True, text=True)
+        assert r.returncode == 0, f"refus inattendu\n{r.stderr}"
+        vu = _lire(r.stdout)
+        assert Path(vu["recette"]).name == "epinglee.yml", (
+            f"la Fedora du rebond est derivee de {vu['recette']}, pas de la recette batie"
+        )
+        assert vu["version"] == demandee != socle, (
+            f"recette epinglee {demandee} mais le rebond demande {vu['version']}"
         )
 
 
