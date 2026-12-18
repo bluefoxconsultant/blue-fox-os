@@ -130,8 +130,8 @@ modules:
       # Corollaire assume : on perd la page d'intro brandee que
       # files/usr/share/plasma/plasma-welcome/ lui livrait.
       - plasma-welcome
-      - firefox
-      - firefox-langpacks
+      # firefox et firefox-langpacks : retires par files/scripts/retirer-firefox.sh
+      # (module script), seulement s'ils sont la (#28637).
 
   - type: default-flatpaks@v1
     notify: true
@@ -170,6 +170,10 @@ modules:
       - for D in "${CONFIG_DIRECTORY}/scripts" "${CONFIG_DIRECTORY}/files/scripts"; do [ -f "$D/install-tailscale-rpm.sh" ] && exec bash "$D/install-tailscale-rpm.sh"; done; echo "ERREUR - install-tailscale-rpm.sh introuvable sous ${CONFIG_DIRECTORY}" >&2; exit 1
       # Refresh fontconfig cache pour Lexend hand-baked (cf bf.yml).
       - fc-cache -f /usr/share/fonts/lexend/
+      # firefox : retrait CONDITIONNEL (#28637). La base kinoite-main a cesse de
+      # le livrer le 2026-12-18 et un `remove:` sur un paquet absent casse la
+      # construction. Voir files/scripts/retirer-firefox.sh.
+      - for D in "${CONFIG_DIRECTORY}/scripts" "${CONFIG_DIRECTORY}/files/scripts"; do [ -f "$D/retirer-firefox.sh" ] && exec bash "$D/retirer-firefox.sh"; done; echo "ERREUR - retirer-firefox.sh introuvable sous ${CONFIG_DIRECTORY}" >&2; exit 1
       # Les tables MIME de Fedora designent firefox pour http/https/text-html,
       # or la recette le RETIRE de l'image. Un gestionnaire fantome fait
       # descendre xdg-open jusqu'au premier programme revendiquant text/html

@@ -61,8 +61,8 @@ modules:
       # jamais touché (mesuré le 2026-09-13). Il se coupe par le drapeau
       # files/etc/plasma-setup-done, et chaque recipe tenant l'affirme au build.
       - plasma-welcome
-      - firefox                  # remplacé par Brave Flatpak
-      - firefox-langpacks
+      # firefox (remplacé par Brave Flatpak) : retrait conditionnel par
+      # files/scripts/retirer-firefox.sh depuis #28637, la base ne le livre plus.
 
   # 2. Flatpaks installés au premier boot (Flathub uniquement).
   # Pin @v1 (v2 breaking schema, voir https://blue-build.org/reference/modules/default-flatpaks/).
