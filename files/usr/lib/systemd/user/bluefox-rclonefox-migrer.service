@@ -1,0 +1,14 @@
+[Unit]
+Description=Blue Fox OS - montages Nextcloud visibles par rclonefox (une fois par usager)
+Documentation=https://github.com/bluefoxconsultant/blue-fox-os
+# Une seule passe par usager : le temoin est pose a la fin. Sur un compte neuf,
+# rien a faire (l'agent d'accueil ecrit deja la socket, /etc/skel coche le
+# demarrage automatique), la passe pose seulement le temoin.
+ConditionPathExists=!%h/.local/state/bluefox/rclonefox-migre
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/bluefox-rclonefox-migrer
+
+[Install]
+WantedBy=default.target
