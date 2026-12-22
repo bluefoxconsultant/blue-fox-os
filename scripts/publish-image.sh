@@ -289,23 +289,6 @@ log "2b/7 stage du RPM Tailscale (telechargement avec reprises)"
 python3 "${WORKDIR}/scripts/stage_tailscale_rpm.py" "${WORKDIR}/files" \
     || die "stage du RPM Tailscale impossible"
 
-# --- 2c. rclonefox, derniere version publiee --------------------------------
-# Choix d'Olivier (2026-12-21) : chaque image embarque la DERNIERE version de
-# rclonefox, lue en amont a chaque construction. La version n'etant dans aucun
-# fichier du depot, la revision git ne la dit pas : on la pose en etiquette
-# (recipes -> ${BF_RCLONEFOX_VERSION}) et l'etape 7 la relit sur l'image publiee.
-log "2c/7 build + stage du RPM rclonefox (derniere version publiee)"
-SLUG="$SLUG" ./scripts/build-rclonefox-rpm.sh \
-    || die "RPM rclonefox impossible a construire"
-rm -f "${RPM_STAGING}"/rclonefox*.rpm
-RCLONEFOX_SRC="$(find "${WORKDIR}/rclonefox/build/RPMS/x86_64" -name 'rclonefox-*.x86_64.rpm' -print -quit)"
-[ -n "$RCLONEFOX_SRC" ] || die "RPM rclonefox introuvable apres build-rclonefox-rpm.sh"
-cp "$RCLONEFOX_SRC" "${RPM_STAGING}/rclonefox.rpm"
-BF_RCLONEFOX_VERSION="$(sed -n 's/^version=//p' "${WORKDIR}/rclonefox/build/RPMS/x86_64/rclonefox.provenance")"
-[ -n "$BF_RCLONEFOX_VERSION" ] || die "version de rclonefox illisible dans rclonefox.provenance"
-export BF_RCLONEFOX_VERSION
-log "    $(basename "$RCLONEFOX_SRC") -> rclonefox.rpm ($(sed -n 's/^commit=//p' "${WORKDIR}/rclonefox/build/RPMS/x86_64/rclonefox.provenance"))"
-
 # --- 2b. stage de bfos_apply.py --------------------------------------------
 # bluefox-policy-sync reutilise le rendu des listes Flatpak de
 # install/bfos_apply.py plutot que d'en garder sa propre copie : le fichier
@@ -320,6 +303,40 @@ cp "${WORKDIR}/install/bfos_apply.py" "${APPLY_STAGING}/bfos_apply.py"
 # local (les tests chargent files/usr/libexec/bluefox-policy-sync par chemin)
 # partirait avec. On nettoie plutot que d'esperer que personne n'en depose.
 find "${WORKDIR}/files" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+
+# --- 2c. rclonefox, derniere version publiee --------------------------------
+# Choix d'Olivier (2026-12-21) : chaque image embarque la DERNIERE version de
+# rclonefox, lue en amont a chaque construction. La version n'etant dans aucun
+# fichier du depot, la revision git ne la dit pas : on la pose en etiquette
+# (recipes -> ${BF_RCLONEFOX_VERSION}) et l'etape 7 la relit sur l'image publiee.
+log "2c/7 build + stage du RPM rclonefox (derniere version publiee)"
+# Version de l'image en ligne : une « derniere version » plus ancienne est
+# refusee par build-rclonefox-rpm.sh (retour en arriere silencieux sinon).
+RCLONEFOX_VERSION_PRECEDENTE=""
+if command -v skopeo >/dev/null 2>&1; then
+    RCLONEFOX_VERSION_PRECEDENTE="$(skopeo inspect "docker://${IMAGE}" 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("Labels",{}).get("io.github.bluefoxconsultant.rclonefox.version",""))' 2>/dev/null || true)"
+fi
+log "    version de l'image en ligne : ${RCLONEFOX_VERSION_PRECEDENTE:-<aucune>}"
+SLUG="$SLUG" RCLONEFOX_VERSION_PRECEDENTE="$RCLONEFOX_VERSION_PRECEDENTE" \
+    ./scripts/build-rclonefox-rpm.sh \
+    || die "RPM rclonefox impossible a construire"
+rm -f "${RPM_STAGING}"/rclonefox*.rpm
+RCLONEFOX_SRC="$(find "${WORKDIR}/rclonefox/build/RPMS/x86_64" -name 'rclonefox-*.x86_64.rpm' -print -quit)"
+[ -n "$RCLONEFOX_SRC" ] || die "RPM rclonefox introuvable apres build-rclonefox-rpm.sh"
+cp "$RCLONEFOX_SRC" "${RPM_STAGING}/rclonefox.rpm"
+BF_RCLONEFOX_VERSION="$(sed -n 's/^version=//p' "${WORKDIR}/rclonefox/build/RPMS/x86_64/rclonefox.provenance")"
+[ -n "$BF_RCLONEFOX_VERSION" ] || die "version de rclonefox illisible dans rclonefox.provenance"
+export BF_RCLONEFOX_VERSION
+log "    $(basename "$RCLONEFOX_SRC") -> rclonefox.rpm ($(sed -n 's/^commit=//p' "${WORKDIR}/rclonefox/build/RPMS/x86_64/rclonefox.provenance"))"
+# Du code amont vient de tourner (dans un container qui ne voit pas le depot,
+# mais on ne s'en remet pas a cette seule barriere) : l'arbre doit etre
+# exactement celui qu'on a verifie au preflight, sinon la revision etiquetee
+# mentirait et la suite executerait autre chose que ce commit.
+if [ "$DRY_RUN" = "0" ] && [ "${PUBLISH_ALLOW_UNCLEAN:-0}" != "1" ]; then
+    [ -z "$(git -C "$WORKDIR" status --porcelain)" ] \
+        || die "l'arbre a change pendant l'etape 2c (build rclonefox) : refus de continuer."
+fi
 
 # --- 3. branding + stack KDE ----------------------------------------------
 # BUILD=0 : on veut seulement materialiser files/ + tenant.json + le theme KDE.

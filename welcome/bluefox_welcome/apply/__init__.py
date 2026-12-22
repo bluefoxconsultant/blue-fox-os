@@ -11,6 +11,7 @@ from .horloges import appliquer_horloges
 from .photo import appliquer_photo
 from .emplacements import ajouter_emplacements
 from .pwa_lanceurs import appliquer_pwa_epinglees
+from .rclonefox import relancer_rclonefox
 
 __all__ = [
     "ajouter_emplacements",
@@ -22,4 +23,5 @@ __all__ = [
     "apply_bitwarden_prefs",
     "apply_brave_policy",
     "apply_kde_theme",
+    "relancer_rclonefox",
 ]

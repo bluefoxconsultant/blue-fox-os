@@ -2,7 +2,7 @@
 # Build le RPM rclonefox a partir de la DERNIERE version publiee en amont.
 #
 # Usage : SLUG=<tenant> scripts/build-rclonefox-rpm.sh [OUT_DIR]
-# Sortie : OUT_DIR/rclonefox-<version>-1.bf.fc<N>.x86_64.rpm
+# Sortie : OUT_DIR/rclonefox-<version>-1.bf.fc<N>.x86_64.rpm   (signe si cle)
 #          OUT_DIR/rclonefox.provenance   (version=, tag=, commit=)
 #          (defaut OUT_DIR = rclonefox/build/RPMS/x86_64/)
 #
@@ -16,10 +16,23 @@
 # Variables :
 #   RCLONEFOX_VERSION   force une version (ex. 0.7.0) au lieu de la derniere :
 #                       pour rejouer une construction passee. Le dit fort.
+#   RCLONEFOX_VERSION_PRECEDENTE  version portee par l'image publiee (lue par
+#                       publish-image.sh) : une « derniere version » PLUS
+#                       ANCIENNE est refusee, sauf version forcee.
 #   SLUG                locataire bati : la Fedora du rebond en est derivee,
 #                       comme pour bluefox-welcome (voir build-welcome-rpm.sh).
 #   BLUEFOX_RPM_GPG_NAME  signe le RPM sur l'hote a la fin (meme regle que le
 #                       welcome : publish-image.sh l'exige, un build de dev non).
+#
+# 🔴 FRONTIERE DE CONFIANCE (relecture adverse du 2026-12-21). Le code amont
+# n'est pas le notre et n'est pas epingle : son build.sh et son import tournent
+# pendant rpmbuild. Ici, contrairement au welcome, le container ne voit donc
+# PAS le depot : il recoit en lecture seule la tarball et le spec, et n'ecrit
+# que dans un dossier de sortie vide. Monte en ecriture, il pouvait reecrire
+# sign-welcome-rpm.sh ou publish-image.sh, que l'hote execute ensuite avec la
+# cle GPG, COSIGN_PRIVATE_KEY et le jeton du registre. Et rien de ce qu'il rend
+# n'est signe sans controle : un seul fichier, au nom attendu, sans scriptlet,
+# sans setuid, aux seuls chemins prevus (verifier_paquet).
 #
 # Aucune valeur par defaut silencieuse : sans reseau pour lire la derniere
 # version, le script REFUSE. Un repli sur « la derniere qu'on connaissait »
@@ -29,7 +42,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PKG_DIR="$REPO_ROOT/rclonefox"
 SPEC="$PKG_DIR/rclonefox.spec"
-TOPDIR="$PKG_DIR/build"
+# Dossier de travail (ignore par git) ; RCLONEFOX_BUILD_DIR sert aux essais, qui
+# ne doivent pas toucher a une construction en cours dans le depot.
+TOPDIR="${RCLONEFOX_BUILD_DIR:-$PKG_DIR/build}"
+ENTREE="$TOPDIR/entree"
+SORTIE="$TOPDIR/sortie"
 OUT_DIR="${1:-$TOPDIR/RPMS/x86_64}"
 NAME="rclonefox"
 AMONT="bluefoxconsultant/rclonefox"
@@ -61,134 +78,163 @@ derniere_version() {
     printf '%s' "$brut" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))'
 }
 
-if [ "${BLUEFOX_RPM_IN_CONTAINER:-0}" = "1" ]; then
-    # Rejoue dans le container : la version et les sources ont ete fixees par
-    # l'hote, on ne relit RIEN en amont (sinon une version publiee entre les
-    # deux lectures changerait le paquet en cours de route).
-    [ -n "${RCLONEFOX_VERSION:-}" ] && [ -n "${RCLONEFOX_COMMIT:-}" ] \
-        && [ -n "${RCLONEFOX_EPOCH:-}" ] \
-        || die "container sans RCLONEFOX_VERSION/COMMIT/EPOCH fixes par l'hote"
-    VERSION="$RCLONEFOX_VERSION"
-    COMMIT="$RCLONEFOX_COMMIT"
-    EPOCH="$RCLONEFOX_EPOCH"
+FORCEE=0
+if [ -n "${RCLONEFOX_VERSION:-}" ]; then
+    FORCEE=1
+    VERSION="${RCLONEFOX_VERSION#v}"
+    echo "==> ⚠️  rclonefox FORCE en ${VERSION} par RCLONEFOX_VERSION :" >&2
+    echo "==>     la derniere version publiee n'est PAS consultee." >&2
 else
-    if [ -n "${RCLONEFOX_VERSION:-}" ]; then
-        VERSION="${RCLONEFOX_VERSION#v}"
-        echo "==> ⚠️  rclonefox FORCE en ${VERSION} par RCLONEFOX_VERSION :" >&2
-        echo "==>     la derniere version publiee n'est PAS consultee." >&2
-    else
-        TAG=$(derniere_version) || TAG=""
-        [ -n "$TAG" ] || die "impossible de lire la derniere version publiee de ${AMONT}
+    TAG=$(derniere_version) || TAG=""
+    [ -n "$TAG" ] || die "impossible de lire la derniere version publiee de ${AMONT}
 (ni l'API GitHub anonyme ni \`gh api\` n'ont repondu). Refus plutot qu'une
 version supposee. Rejouer, ou forcer explicitement RCLONEFOX_VERSION=<x.y.z>."
-        VERSION="${TAG#v}"
-        log "derniere version publiee de rclonefox : ${TAG}"
-    fi
-    version_valide "$VERSION" || die "version « ${VERSION} » inutilisable comme version RPM"
+    VERSION="${TAG#v}"
+    log "derniere version publiee de rclonefox : ${TAG}"
+fi
+version_valide "$VERSION" || die "version « ${VERSION} » inutilisable comme version RPM"
 
-    # --- 2. sources du tag ---------------------------------------------------
-    # Clone du TAG, pas de l'archive de la page de version : le commit qu'on
-    # lit ici est celui qu'on inscrit dans le paquet (VCS:) et dans l'image.
-    rm -rf "$TOPDIR"
-    mkdir -p "$TOPDIR"/{SOURCES,SPECS,src}
-    git -c advice.detachedHead=false clone --quiet --depth 1 \
-        --branch "v${VERSION}" "$AMONT_GIT" "$TOPDIR/src/${NAME}" \
-        || die "tag v${VERSION} introuvable dans ${AMONT_GIT}"
-    # (Le tag amont est annote : git previent « refs/tags/v… is not a commit! »
-    # au clonage. Sans consequence, HEAD est bien le commit pointe par le tag.)
-    COMMIT=$(git -C "$TOPDIR/src/${NAME}" rev-parse HEAD)
-    # Date du commit amont comme date de construction : deux constructions de
-    # la meme version donnent les memes horodatages dans le paquet.
-    EPOCH=$(git -C "$TOPDIR/src/${NAME}" log -1 --format=%ct)
-    git -C "$TOPDIR/src/${NAME}" archive --format=tar.gz \
-        --prefix="${NAME}-${VERSION}/" -o "$TOPDIR/SOURCES/${NAME}-${VERSION}.tar.gz" HEAD
-    log "sources : v${VERSION} = ${COMMIT}"
+# Une « derniere version » remise a la main sur une version plus ancienne
+# ferait reculer le parc sans un mot.
+PRECEDENTE="${RCLONEFOX_VERSION_PRECEDENTE:-}"
+if [ -n "$PRECEDENTE" ] && [ "$FORCEE" = 0 ] && version_valide "$PRECEDENTE" \
+   && [ "$VERSION" != "$PRECEDENTE" ] \
+   && [ "$(printf '%s\n%s\n' "$VERSION" "$PRECEDENTE" | sort -V | tail -1)" = "$PRECEDENTE" ]; then
+    die "la derniere version publiee (${VERSION}) est PLUS ANCIENNE que celle de
+l'image en ligne (${PRECEDENTE}). Refus d'un retour en arriere silencieux ;
+le forcer explicitement avec RCLONEFOX_VERSION=${VERSION}."
 fi
 
-sign_or_warn() {
-    local rpms=("$OUT_DIR/${NAME}-${VERSION}"-*.x86_64.rpm)
-    [ -f "${rpms[0]}" ] || die "aucun RPM ${NAME}-${VERSION} dans ${OUT_DIR}"
-    if [ -n "${BLUEFOX_RPM_GPG_NAME:-}" ]; then
-        "$REPO_ROOT/scripts/sign-welcome-rpm.sh" "${rpms[@]}"
-    else
-        echo "==> ⚠️  RPM NON SIGNE : BLUEFOX_RPM_GPG_NAME n'est pas definie." >&2
-        echo "==>     Acceptable pour un build de dev. L'image refusera de l'installer." >&2
-    fi
+# --- 2. sources du TAG ------------------------------------------------------
+# ⚠️ Pas `git clone --branch v<x>` : il prend une BRANCHE du meme nom avant le
+# tag (relecture adverse, reproduit). On va chercher refs/tags/ explicitement,
+# et on recoupe le commit avec ce que le serveur annonce pour ce tag.
+rm -rf "$TOPDIR"
+mkdir -p "$ENTREE" "$SORTIE" "$TOPDIR/src"
+SRC="$TOPDIR/src/${NAME}"
+git init --quiet "$SRC" || die "git init impossible dans ${SRC}"
+git -C "$SRC" fetch --quiet --depth 1 "$AMONT_GIT" \
+    "+refs/tags/v${VERSION}:refs/tags/v${VERSION}" \
+    || die "tag v${VERSION} introuvable dans ${AMONT_GIT}"
+COMMIT=$(git -C "$SRC" rev-parse --verify "refs/tags/v${VERSION}^{commit}") \
+    || die "le tag v${VERSION} ne designe aucun commit"
+ANNONCE=$(git -C "$SRC" ls-remote "$AMONT_GIT" "refs/tags/v${VERSION}" "refs/tags/v${VERSION}^{}" \
+    | awk -v t="refs/tags/v${VERSION}" '$2 == t "^{}" {p=$1} $2 == t {l=$1} END {print (p ? p : l)}') \
+    || die "git ls-remote ${AMONT_GIT} a echoue"
+[ "$COMMIT" = "$ANNONCE" ] || die "commit du tag v${VERSION} incoherent :
+  recu    : ${COMMIT}
+  annonce : ${ANNONCE:-<rien>}"
+# Date du commit amont comme date de construction : deux constructions de la
+# meme version donnent les memes horodatages dans le paquet.
+EPOCH=$(git -C "$SRC" log -1 --format=%ct "$COMMIT") || die "date du commit ${COMMIT} illisible"
+git -C "$SRC" archive --format=tar.gz --prefix="${NAME}-${VERSION}/" \
+    -o "$ENTREE/${NAME}-${VERSION}.tar.gz" "$COMMIT" || die "git archive ${COMMIT} a echoue"
+cp "$SPEC" "$ENTREE/"
+log "sources : v${VERSION} = ${COMMIT}"
+
+# --- 3. rpmbuild dans fedora:<N>, sans le depot -----------------------------
+# Toujours en container, meme sur un hote Fedora : le code amont ne tourne
+# jamais la ou sont les cles. <N> est celle de l'IMAGE (les greffons Dolphin se
+# lient a ses KF6, et le python(abi) du paquet doit s'y resoudre) ; sa
+# derivation vit dans build-welcome-rpm.sh, interrogee par sa couture plutot
+# que recopiee.
+command -v podman >/dev/null 2>&1 || die "podman introuvable : le RPM ne se bati qu'en container."
+FEDORA_N=$(BLUEFOX_RPM_DIRE_SOCLE=complet "$REPO_ROOT/scripts/build-welcome-rpm.sh" \
+    | sed -n 's/^fedora=//p')
+[[ "$FEDORA_N" =~ ^[0-9]+$ ]] || die "Fedora de l'image illisible (voir build-welcome-rpm.sh)."
+log "rpmbuild dans fedora:${FEDORA_N} (depot NON monte ; entree en lecture seule)"
+# La cle privee n'entre pas dans le container : aucune variable GPG, aucun
+# trousseau monte, et la signature est faite sur l'hote, apres controle.
+podman run --rm \
+    -v "${ENTREE}:/entree:ro,z" \
+    -v "${SORTIE}:/sortie:z" \
+    -e VERSION="$VERSION" \
+    -e COMMIT="$COMMIT" \
+    -e SOURCE_DATE_EPOCH="$EPOCH" \
+    "fedora:${FEDORA_N}" \
+    bash -c '
+        set -euo pipefail
+        dnf -y -q install rpm-build gcc-c++ python3-devel \
+            qt6-qtbase-devel kf6-kio-devel kf6-kcoreaddons-devel
+        rpmbuild -bb /entree/rclonefox.spec \
+            --define "_topdir /tmp/top" \
+            --define "_sourcedir /entree" \
+            --define "source_date_epoch_from_changelog 0" \
+            --define "rclonefox_version $VERSION" \
+            --define "rclonefox_commit $COMMIT"
+        cp /tmp/top/RPMS/x86_64/*.rpm /sortie/
+    '
+
+# --- 4. controle de ce que le container a rendu ------------------------------
+ATTENDU="${NAME}-${VERSION}-1.bf.fc${FEDORA_N}.x86_64.rpm"
+mapfile -t RENDUS < <(find "$SORTIE" -mindepth 1 -printf '%f\n')
+[ "${#RENDUS[@]}" = 1 ] && [ "${RENDUS[0]}" = "$ATTENDU" ] || die \
+    "le container devait rendre ${ATTENDU} et rien d'autre ; il a rendu :
+$(printf '  %s\n' "${RENDUS[@]}")"
+RPM_RENDU="$SORTIE/$ATTENDU"
+[ -f "$RPM_RENDU" ] && [ ! -L "$RPM_RENDU" ] || die "${ATTENDU} n'est pas un fichier ordinaire"
+
+verifier_paquet() {  # <rpm> : en-tete, scriptlets, modes et chemins
+    local rpm="$1" db
+    # Base jetable : sur Arch, toute commande rpm meurt sans elle (« can't
+    # create transaction lock »), et l'erreur avalee lirait une chaine vide.
+    db="$(mktemp -d)"
+    rpm --dbpath "$db" --initdb
+    local tete
+    tete=$(rpm --dbpath "$db" -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH} %{VCS}' "$rpm")
+    [ "$tete" = "${NAME} ${VERSION} 1.bf.fc${FEDORA_N} x86_64 git+https://github.com/${AMONT}#${COMMIT}" ] \
+        || { rm -rf "$db"; die "en-tete inattendu : ${tete}"; }
+    # Un scriptlet ou un declencheur tournerait en root pendant la
+    # construction de l'image ; notre spec n'en declare aucun.
+    local scripts
+    scripts=$(rpm --dbpath "$db" -qp --scripts --triggers "$rpm")
+    [ -z "$scripts" ] || { rm -rf "$db"; die "scriptlets inattendus :
+${scripts}"; }
+    rpm --dbpath "$db" -qp --qf '[%{FILEMODES:octal} %{FILENAMES}\n]' "$rpm" > "$TOPDIR/fichiers.txt"
+    rm -rf "$db"
+    python3 -I - "$TOPDIR/fichiers.txt" <<'PY' || die "contenu du paquet hors des chemins prevus"
+import re, sys
+PERMIS = [
+    r"/usr/bin/rclonefox", r"/usr/bin/rclonefox-overlay-probe",
+    r"/usr/share/rclonefox(/.*)?",
+    r"/usr/lib64/qt6/plugins/kf6/overlayicon/rclonefoxoverlay\.so",
+    r"/usr/lib64/qt6/plugins/kf6/kfileitemaction/rclonefoxmenu\.so",
+    r"/usr/share/icons/hicolor/scalable/apps/(io\.github\.bluefoxconsultant\.)?rclonefox\.svg",
+    r"/usr/share/icons/hicolor/scalable/emblems/rclonefox-[a-z]+\.svg",
+    r"/usr/share/applications/io\.github\.bluefoxconsultant\.rclonefox\.desktop",
+    r"/usr/share/metainfo/io\.github\.bluefoxconsultant\.rclonefox\.metainfo\.xml",
+    r"/usr/share/(doc|licenses)/rclonefox(/[^/]+)*",
+    r"/usr/lib/\.build-id(/[0-9a-f]{2}(/[0-9a-f]+)?)?",
+    r"/etc/skel/\.config/autostart/rclonefox\.desktop",
+]
+mauvais = []
+for ligne in open(sys.argv[1]):
+    mode, _, chemin = ligne.rstrip("\n").partition(" ")
+    m = int(mode, 8)
+    lien = (m & 0o170000) == 0o120000   # les liens portent 0777 : sans objet
+    if not lien and (m & 0o7000 or m & 0o002):
+        mauvais.append(f"mode {mode} : {chemin}")
+    elif ".." in chemin.split("/") or not any(re.fullmatch(p, chemin) for p in PERMIS):
+        mauvais.append(f"chemin : {chemin}")
+for x in mauvais:
+    print("  " + x, file=sys.stderr)
+sys.exit(1 if mauvais else 0)
+PY
 }
-
-ecrire_provenance() {
-    mkdir -p "$OUT_DIR"
-    printf 'version=%s\ntag=v%s\ncommit=%s\n' "$VERSION" "$VERSION" "$COMMIT" \
-        > "$OUT_DIR/$PROVENANCE_NOM"
-}
-
-# --- 3. rebond dans fedora:<N> ---------------------------------------------
-# Meme raison que le welcome : les macros Qt 6 de Fedora (%_qt6_plugindir…) et
-# les en-tetes KF6 n'existent pas sur la machine de build (Garuda). Et <N> doit
-# etre celle de l'IMAGE : les greffons Dolphin se lient aux KF6 de la Fedora
-# batie, et le python(abi) du paquet doit s'y resoudre.
-native_rpm_stack() {
-    command -v rpmbuild >/dev/null 2>&1 || return 1
-    [ "$(rpm --eval '%{_qt6_plugindir}' 2>/dev/null)" != '%{_qt6_plugindir}' ]
-}
-
-if [ "${BLUEFOX_RPM_IN_CONTAINER:-0}" != "1" ] && ! native_rpm_stack; then
-    [ "${BLUEFOX_RPM_NO_CONTAINER:-0}" = "1" ] \
-        && die "macros Qt 6 de Fedora absentes et container interdit."
-    command -v podman >/dev/null 2>&1 || die "ni macros Qt 6 de Fedora, ni podman."
-    # La derivation de <N> vit dans build-welcome-rpm.sh (deux temoins de
-    # l'image de base, refus s'ils divergent) : on l'interroge par sa couture
-    # au lieu d'en tenir une deuxieme copie qui finirait par deriver.
-    FEDORA_N=$(BLUEFOX_RPM_DIRE_SOCLE=complet "$REPO_ROOT/scripts/build-welcome-rpm.sh" \
-        | sed -n 's/^fedora=//p')
-    [ -n "$FEDORA_N" ] || die "Fedora de l'image illisible (voir build-welcome-rpm.sh)."
-    log "rebond dans fedora:${FEDORA_N} via podman (version derivee de l'image de base)"
-    # Dossiers de sortie crees cote hote, avant le container : ils restent a
-    # l'usager de la machine de build quel que soit l'usager du container.
-    mkdir -p "$OUT_DIR" "$TOPDIR/RPMS/x86_64"
-    # La cle privee n'entre pas dans le container : aucune variable GPG ici,
-    # la signature est faite sur l'hote juste apres.
-    podman run --rm \
-        -v "${REPO_ROOT}:/src:z" \
-        -w /src \
-        -e BLUEFOX_RPM_IN_CONTAINER=1 \
-        -e RCLONEFOX_VERSION="$VERSION" \
-        -e RCLONEFOX_COMMIT="$COMMIT" \
-        -e RCLONEFOX_EPOCH="$EPOCH" \
-        "fedora:${FEDORA_N}" \
-        bash -c '
-            set -euo pipefail
-            dnf -y -q install rpm-build gcc-c++ python3-devel \
-                qt6-qtbase-devel kf6-kio-devel kf6-kcoreaddons-devel
-            exec scripts/build-rclonefox-rpm.sh "$@"
-        ' _ "$@"
-    ecrire_provenance
-    sign_or_warn
-    exit 0
-fi
-
-# --- 4. rpmbuild ------------------------------------------------------------
-log "build ${NAME}-${VERSION}"
-mkdir -p "$TOPDIR"/{BUILD,BUILDROOT,RPMS,SRPMS,SPECS}
-cp "$SPEC" "$TOPDIR/SPECS/"
-SOURCE_DATE_EPOCH="$EPOCH" rpmbuild -bb "$TOPDIR/SPECS/$(basename "$SPEC")" \
-    --define "_topdir $TOPDIR" \
-    --define "source_date_epoch_from_changelog 0" \
-    --define "_sourcedir $TOPDIR/SOURCES" \
-    --define "rclonefox_version $VERSION" \
-    --define "rclonefox_commit $COMMIT"
+verifier_paquet "$RPM_RENDU"
+log "paquet controle : un fichier, aucun scriptlet, chemins prevus seulement"
 
 mkdir -p "$OUT_DIR"
-RPM_BUILT_DIR="$TOPDIR/RPMS/x86_64"
-if [[ "$(realpath "$RPM_BUILT_DIR")" != "$(realpath "$OUT_DIR")" ]]; then
-    cp "$RPM_BUILT_DIR/${NAME}-${VERSION}"-*.x86_64.rpm "$OUT_DIR/"
-fi
-log "RPM dans $OUT_DIR :"
-ls -la "$OUT_DIR/${NAME}-${VERSION}"-*.x86_64.rpm
+rm -f "$OUT_DIR/${NAME}"-*.rpm "$OUT_DIR/$PROVENANCE_NOM"
+cp "$RPM_RENDU" "$OUT_DIR/$ATTENDU"
+printf 'version=%s\ntag=v%s\ncommit=%s\n' "$VERSION" "$VERSION" "$COMMIT" \
+    > "$OUT_DIR/$PROVENANCE_NOM"
 
-if [ "${BLUEFOX_RPM_IN_CONTAINER:-0}" = "1" ]; then
-    log "signature deleguee a l'hote (la cle privee n'entre pas dans le container)"
+# --- 5. signature, de CE fichier seulement ----------------------------------
+if [ -n "${BLUEFOX_RPM_GPG_NAME:-}" ]; then
+    "$REPO_ROOT/scripts/sign-welcome-rpm.sh" "$OUT_DIR/$ATTENDU"
 else
-    ecrire_provenance
-    sign_or_warn
+    echo "==> ⚠️  RPM NON SIGNE : BLUEFOX_RPM_GPG_NAME n'est pas definie." >&2
+    echo "==>     Acceptable pour un build de dev. L'image refusera de l'installer." >&2
 fi
+log "RPM : $OUT_DIR/$ATTENDU"

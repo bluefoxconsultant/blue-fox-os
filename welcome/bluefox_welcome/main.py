@@ -36,6 +36,7 @@ from .apply import (
     apply_kde_theme,
     apply_rclone_mount,
     apply_session_mounts,
+    relancer_rclonefox,
 )
 from .auth.nc_login_flow import initiate as nc_login_initiate
 from .auth.nc_login_flow import poll_once as nc_login_poll_once
@@ -733,6 +734,10 @@ def _finalize_and_apply(
             # Chaque montage dans le panneau de gauche de Dolphin (#26870).
             ok, msg = ajouter_emplacements(points_de_montage(mounts))
             results.append(("emplacements", ok, msg))
+            # rclonefox a demarre avec la session, avant ces unites : il ne
+            # les lit qu'a son lancement.
+            ok, msg = relancer_rclonefox()
+            results.append(("rclonefox", ok, msg))
     else:
         results.append(("rclone_mount", False,
                         "ignoré (connexion SSO non complétée ou mount décoché)"))

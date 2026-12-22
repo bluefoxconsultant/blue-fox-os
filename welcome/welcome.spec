@@ -55,6 +55,8 @@ mkdir -p %{buildroot}%{_localstatedir}/lib/bluefox-welcome
 * Mon Dec 21 2026 Olivier Morneau <olivier@bluefoxconsultant.com> - 0.3.1-1
 - Montages Nextcloud : controle a distance de rclone sur une socket privee
   ($XDG_RUNTIME_DIR/rclonefox/<unite>.sock), pour que rclonefox les voie.
+- Relance rclonefox apres la pose des montages (il ne lit les unites qu'au
+  demarrage).
 
 * Wed Oct 28 2026 Olivier Morneau <olivier@bluefoxconsultant.com> - 0.3.0-1
 - Adresses des services lues dans la politique (#27109) : nextcloud,

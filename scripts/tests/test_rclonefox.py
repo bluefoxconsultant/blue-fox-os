@@ -77,11 +77,42 @@ def test_aucune_version_codee_en_dur():
     assert not re.search(r"RCLONEFOX_VERSION:-[0-9]", BUILD.read_text())
 
 
-def test_la_cle_privee_n_entre_pas_dans_le_container():
+def _bloc_container() -> str:
     corps = BUILD.read_text()
-    assert "exec podman run" not in corps
-    bloc = corps[corps.index("podman run --rm"):corps.index("ecrire_provenance\n    sign_or_warn")]
-    assert "GPG" not in bloc, bloc[:200]
+    debut = corps.index("podman run --rm")
+    return corps[debut:corps.index("\n    '\n", debut)]
+
+
+def test_le_container_ne_voit_pas_le_depot():
+    """Relecture adverse du 2026-12-21 (bloquant) : monte en ecriture, le depot
+    laissait le code amont reecrire sign-welcome-rpm.sh et publish-image.sh, que
+    l'hote execute ensuite avec les cles."""
+    bloc = _bloc_container()
+    montages = re.findall(r'-v "([^"]+)"', bloc)
+    assert montages == ["${ENTREE}:/entree:ro,z", "${SORTIE}:/sortie:z"], montages
+    assert "REPO_ROOT" not in bloc
+    assert "GPG" not in bloc and "gnupg" not in bloc.lower()
+    assert "--volume" not in bloc and "--mount" not in bloc
+    # Plus de chemin natif : le code amont ne tourne jamais sur l'hote.
+    assert "native_rpm_stack" not in BUILD.read_text()
+    assert "exec podman run" not in BUILD.read_text()
+
+
+def test_rien_n_est_signe_sans_controle():
+    code = _code(BUILD)
+    controle = code.index('verifier_paquet "$RPM_RENDU"')
+    signature = code.index("sign-welcome-rpm.sh")
+    assert controle < signature
+    # Un seul chemin signe, jamais un glob du dossier de sortie.
+    assert '"$REPO_ROOT/scripts/sign-welcome-rpm.sh" "$OUT_DIR/$ATTENDU"' in code
+    assert "--scripts --triggers" in code
+    assert "0o7000" in code, "setuid/setgid/sticky refuses"
+
+
+def test_publication_reverifie_l_arbre_apres_le_code_amont():
+    code = _code(PUBLISH)
+    etape = code.index("./scripts/build-rclonefox-rpm.sh")
+    assert code.index("git -C \"$WORKDIR\" status --porcelain", etape) < code.index("bluebuild build")
 
 
 def test_l_installeur_verifie_la_signature_deux_fois():
@@ -95,18 +126,23 @@ def test_l_installeur_verifie_la_signature_deux_fois():
     assert not re.search(r"rm\s+-[a-z]*r[a-z]*\s+\S*rpm-staging", code)
 
 
-def _faux_outils(tmp_path: Path) -> dict:
-    """curl et gh qui echouent : la derniere version est illisible."""
+def _faux_outils(tmp_path: Path, api: str | None = None) -> dict:
+    """curl et gh qui echouent (derniere version illisible), ou un curl qui rend
+    `api` ; git et podman qui echouent : aucun essai ne touche le reseau."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for outil in ("curl", "gh", "podman"):
+    for outil in ("curl", "gh", "podman", "git"):
         f = bin_dir / outil
-        f.write_text("#!/bin/sh\nexit 1\n")
+        if outil == "curl" and api is not None:
+            f.write_text("#!/bin/sh\ncat <<'FIN'\n" + api + "\nFIN\n")
+        else:
+            f.write_text("#!/bin/sh\nexit 1\n")
         f.chmod(0o755)
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env.pop("RCLONEFOX_VERSION", None)
-    env.pop("BLUEFOX_RPM_IN_CONTAINER", None)
+    env.pop("RCLONEFOX_VERSION_PRECEDENTE", None)
+    env["RCLONEFOX_BUILD_DIR"] = str(tmp_path / "build")
     return env
 
 
@@ -129,13 +165,41 @@ def test_version_forcee_inutilisable_refusee(tmp_path, version):
     assert "inutilisable comme version RPM" in p.stderr
 
 
-def test_le_container_exige_la_version_fixee_par_l_hote(tmp_path):
-    env = _faux_outils(tmp_path)
-    env["BLUEFOX_RPM_IN_CONTAINER"] = "1"
-    p = subprocess.run(["bash", str(BUILD), str(tmp_path / "out")], env=env,
-                       capture_output=True, text=True, timeout=60)
+def _jouer(env, tmp_path):
+    return subprocess.run(["bash", str(BUILD), str(tmp_path / "out")], env=env,
+                          capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("tag", ["v1.0-rc1", "v0.7.0;id", "", "main"])
+def test_version_lue_sur_l_api_inutilisable_refusee(tmp_path, tag):
+    p = _jouer(_faux_outils(tmp_path, api='{"tag_name": "%s"}' % tag), tmp_path)
     assert p.returncode != 0
-    assert "fixes par l'hote" in p.stderr
+    assert ("inutilisable comme version RPM" in p.stderr
+            or "impossible de lire la derniere version" in p.stderr), p.stderr
+
+
+def test_une_derniere_version_plus_ancienne_est_refusee(tmp_path):
+    env = _faux_outils(tmp_path, api='{"tag_name": "v0.6.9"}')
+    env["RCLONEFOX_VERSION_PRECEDENTE"] = "0.7.0"
+    p = _jouer(env, tmp_path)
+    assert p.returncode != 0 and "PLUS ANCIENNE" in p.stderr
+
+
+@pytest.mark.parametrize("precedente", ["0.6.9", "0.7.0", "", "0.10.0-dirty"])
+def test_meme_version_ou_plus_recente_passe_le_controle(tmp_path, precedente):
+    env = _faux_outils(tmp_path, api='{"tag_name": "v0.7.0"}')
+    env["RCLONEFOX_VERSION_PRECEDENTE"] = precedente
+    p = _jouer(env, tmp_path)
+    # Il va jusqu'aux sources (git factice qui echoue), donc au-dela du controle.
+    assert "PLUS ANCIENNE" not in p.stderr and "git init impossible" in p.stderr, p.stderr
+
+
+def test_une_version_forcee_passe_outre_le_retour_en_arriere(tmp_path):
+    env = _faux_outils(tmp_path)
+    env["RCLONEFOX_VERSION"] = "0.6.9"
+    env["RCLONEFOX_VERSION_PRECEDENTE"] = "0.7.0"
+    p = _jouer(env, tmp_path)
+    assert "PLUS ANCIENNE" not in p.stderr and "FORCE en 0.6.9" in p.stderr
 
 
 def test_demarrage_automatique_par_skel_pas_par_xdg():
