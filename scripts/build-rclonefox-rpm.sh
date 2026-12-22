@@ -174,7 +174,11 @@ $(printf '  %s\n' "${RENDUS[@]}")"
 RPM_RENDU="$SORTIE/$ATTENDU"
 [ -f "$RPM_RENDU" ] && [ ! -L "$RPM_RENDU" ] || die "${ATTENDU} n'est pas un fichier ordinaire"
 
-verifier_paquet() {  # <rpm> : en-tete, scriptlets, modes et chemins
+verifier_paquet() {  # <rpm> : en-tete, scriptlets, dependances, fichiers
+    # Le fichier rendu est FORGE par l'amont s'il le veut : son build.sh tourne
+    # en root dans le container et peut remplacer cp ou rpmbuild. Le spec en
+    # lecture seule ne contraint donc rien ; ce controle est la seule barriere
+    # avant la signature Blue Fox (relectures adverses 1 et 2, 2026-12-21).
     local rpm="$1" db
     # Base jetable : sur Arch, toute commande rpm meurt sans elle (« can't
     # create transaction lock »), et l'erreur avalee lirait une chaine vide.
@@ -184,14 +188,42 @@ verifier_paquet() {  # <rpm> : en-tete, scriptlets, modes et chemins
     tete=$(rpm --dbpath "$db" -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH} %{VCS}' "$rpm")
     [ "$tete" = "${NAME} ${VERSION} 1.bf.fc${FEDORA_N} x86_64 git+https://github.com/${AMONT}#${COMMIT}" ] \
         || { rm -rf "$db"; die "en-tete inattendu : ${tete}"; }
-    # Un scriptlet ou un declencheur tournerait en root pendant la
-    # construction de l'image ; notre spec n'en declare aucun.
+    # Scriptlets (%pre, %post, %pretrans Lua…), declencheurs de paquet ET
+    # declencheurs de fichiers (%filetriggerin, %transfiletriggerin) : tous
+    # tourneraient en root a l'installation. ⚠️ --triggers ne liste PAS les
+    # declencheurs de fichiers, il faut --filetriggers (relecture 2).
     local scripts
-    scripts=$(rpm --dbpath "$db" -qp --scripts --triggers "$rpm")
+    scripts=$(rpm --dbpath "$db" -qp --scripts --triggers --filetriggers "$rpm")
     [ -z "$scripts" ] || { rm -rf "$db"; die "scriptlets inattendus :
 ${scripts}"; }
-    rpm --dbpath "$db" -qp --qf '[%{FILEMODES:octal} %{FILENAMES}\n]' "$rpm" > "$TOPDIR/fichiers.txt"
+    # Dependances : un Obsoletes retirerait un paquet de l'image (firewalld…),
+    # un Provides se ferait passer pour un autre (tailscale = 99), un Conflicts
+    # casserait la construction.
+    local deps
+    deps=$(rpm --dbpath "$db" -qp --qf '[O %{OBSOLETES}\n][C %{CONFLICTS}\n][S %{SUPPLEMENTS}\n][E %{ENHANCES}\n][P %{PROVIDENAME}\n]' "$rpm")
+    printf '%s\n' "$deps" > "$TOPDIR/dependances.txt"
+    # Une ligne par fichier, champs separes par des tabulations : un nom piege
+    # (tabulation, saut de ligne) casse le decoupage et fait REFUSER.
+    rpm --dbpath "$db" -qp \
+        --qf '[%{FILEMODES:octal}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\t%{FILECAPS}\t%{FILENAMES}\n]' \
+        "$rpm" > "$TOPDIR/fichiers.txt"
     rm -rf "$db"
+    python3 -I - "$TOPDIR/dependances.txt" <<'PY' || die "dependances inattendues dans l'en-tete"
+import re, sys
+FOURNIS = [r"rclonefox", r"rclonefox\(x86-64\)", r"config\(rclonefox\)",
+           r"application\(\)", r"application\(io\.github\.bluefoxconsultant\.rclonefox\.desktop\)",
+           r"metainfo\(\)", r"metainfo\(io\.github\.bluefoxconsultant\.rclonefox\.metainfo\.xml\)"]
+mauvais = []
+for ligne in open(sys.argv[1]).read().splitlines():
+    if not ligne:
+        continue
+    genre, _, valeur = ligne.partition(" ")
+    if genre != "P" or not any(re.fullmatch(f, valeur) for f in FOURNIS):
+        mauvais.append(ligne)
+for x in mauvais:
+    print("  " + x, file=sys.stderr)
+sys.exit(1 if mauvais else 0)
+PY
     python3 -I - "$TOPDIR/fichiers.txt" <<'PY' || die "contenu du paquet hors des chemins prevus"
 import re, sys
 PERMIS = [
@@ -207,13 +239,33 @@ PERMIS = [
     r"/usr/lib/\.build-id(/[0-9a-f]{2}(/[0-9a-f]+)?)?",
     r"/etc/skel/\.config/autostart/rclonefox\.desktop",
 ]
+ORDINAIRE, DOSSIER, LIEN = 0o100000, 0o040000, 0o120000
+lignes = open(sys.argv[1]).read().split("\n")[:-1]
+# Sans aucune capacite, l'etiquette FILECAPS est ABSENTE et rpm rend « (none) »
+# pour chaque fichier. « (none) » ne vaut « aucune » que s'il vaut pour tous :
+# une etiquette presente doit etre vide partout.
+sans_etiquette = all(l.split("\t")[3:4] == ["(none)"] for l in lignes)
 mauvais = []
-for ligne in open(sys.argv[1]):
-    mode, _, chemin = ligne.rstrip("\n").partition(" ")
-    m = int(mode, 8)
-    lien = (m & 0o170000) == 0o120000   # les liens portent 0777 : sans objet
-    if not lien and (m & 0o7000 or m & 0o002):
-        mauvais.append(f"mode {mode} : {chemin}")
+for ligne in lignes:
+    champs = ligne.split("\t")
+    if len(champs) != 5:
+        mauvais.append(f"ligne illisible : {ligne!r}")
+        continue
+    mode, usager, groupe, caps, chemin = champs
+    try:
+        m = int(mode, 8)
+    except ValueError:
+        mauvais.append(f"mode illisible : {ligne!r}")
+        continue
+    genre = m & 0o170000
+    if genre not in (ORDINAIRE, DOSSIER, LIEN):
+        mauvais.append(f"type {oct(genre)} : {chemin}")      # peripherique, fifo, socket
+    elif genre != LIEN and (m & 0o7000 or m & 0o022):
+        mauvais.append(f"mode {mode} : {chemin}")            # setuid/gid, sticky, g+w, o+w
+    elif (usager, groupe) != ("root", "root"):
+        mauvais.append(f"proprietaire {usager}:{groupe} : {chemin}")
+    elif caps and not (sans_etiquette and caps == "(none)"):
+        mauvais.append(f"capacites {caps} : {chemin}")        # %caps(...) = setuid sans le bit
     elif ".." in chemin.split("/") or not any(re.fullmatch(p, chemin) for p in PERMIS):
         mauvais.append(f"chemin : {chemin}")
 for x in mauvais:
@@ -222,7 +274,7 @@ sys.exit(1 if mauvais else 0)
 PY
 }
 verifier_paquet "$RPM_RENDU"
-log "paquet controle : un fichier, aucun scriptlet, chemins prevus seulement"
+log "paquet controle : un fichier, aucun scriptlet ni declencheur, dependances et fichiers bornes"
 
 mkdir -p "$OUT_DIR"
 rm -f "$OUT_DIR/${NAME}"-*.rpm "$OUT_DIR/$PROVENANCE_NOM"

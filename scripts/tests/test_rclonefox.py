@@ -210,3 +210,90 @@ def test_demarrage_automatique_par_skel_pas_par_xdg():
     assert "Exec=rclonefox --tray" in spec
     assert "xdg/autostart" not in _code(SPEC)
     assert not (REPO / "files" / "etc" / "xdg" / "autostart" / "rclonefox.desktop").exists()
+
+
+# --- verifier_paquet : la seule barriere avant la signature -----------------
+# Le build.sh amont tourne en root dans le container et peut forger le RPM
+# rendu. Ces essais jouent les deux controles du script (extraits tels quels)
+# sur des listes piegees, comme les rendrait rpm (relecture adverse 2).
+
+def _controles() -> list[str]:
+    corps = BUILD.read_text()
+    blocs = re.findall(r"<<'PY' \|\| die [^\n]*\n(.*?)\nPY\n", corps, re.S)
+    assert len(blocs) == 2, "deux controles python attendus (dependances, fichiers)"
+    return blocs
+
+
+def _juger(tmp_path, bloc: str, contenu: str) -> subprocess.CompletedProcess:
+    entree = tmp_path / "liste.txt"
+    entree.write_text(contenu)
+    return subprocess.run(["python3", "-I", "-", str(entree)], input=bloc,
+                          capture_output=True, text=True, timeout=30)
+
+
+SAIN_DEPS = ("P application()\nP application(io.github.bluefoxconsultant.rclonefox.desktop)\n"
+             "P config(rclonefox)\nP metainfo()\n"
+             "P metainfo(io.github.bluefoxconsultant.rclonefox.metainfo.xml)\n"
+             "P rclonefox\nP rclonefox(x86-64)\n")
+
+
+def test_dependances_saines_acceptees(tmp_path):
+    assert _juger(tmp_path, _controles()[0], SAIN_DEPS).returncode == 0
+
+
+@pytest.mark.parametrize("ligne", ["O firewalld", "C sudo", "P tailscale",
+                                   "S (kernel)", "E dolphin", "P rclonefox-extra"])
+def test_dependance_piegee_refusee(tmp_path, ligne):
+    p = _juger(tmp_path, _controles()[0], SAIN_DEPS + ligne + "\n")
+    assert p.returncode != 0 and ligne in p.stderr
+
+
+def _f(mode="100755", u="root", g="root", caps="", chemin="/usr/bin/rclonefox"):
+    return f"{mode}\t{u}\t{g}\t{caps}\t{chemin}\n"
+
+
+SAIN_FICHIERS = (_f() + _f(chemin="/usr/bin/rclonefox-overlay-probe")
+                 + _f("40755", chemin="/usr/share/rclonefox")
+                 + _f("100644", chemin="/usr/share/rclonefox/rclonefox/__init__.py")
+                 + _f("120777", chemin="/usr/lib/.build-id/ab/cdef0123")
+                 + _f("100644", chemin="/etc/skel/.config/autostart/rclonefox.desktop"))
+
+
+def test_fichiers_sains_acceptes(tmp_path):
+    p = _juger(tmp_path, _controles()[1], SAIN_FICHIERS)
+    assert p.returncode == 0, p.stderr
+
+
+def test_sans_etiquette_de_capacites_none_partout_accepte(tmp_path):
+    contenu = "".join(l.replace("\troot\troot\t\t", "\troot\troot\t(none)\t")
+                      for l in SAIN_FICHIERS.splitlines(True))
+    assert contenu.count("(none)") == 6
+    assert _juger(tmp_path, _controles()[1], contenu).returncode == 0
+
+
+@pytest.mark.parametrize("piege", [
+    _f(caps="cap_setuid=ep", chemin="/usr/bin/rclonefox-overlay-probe"),   # setuid sans le bit
+    _f(caps="(none)", chemin="/usr/share/rclonefox/x"),                     # (none) isole : etiquette presente
+    _f("104755"),                                                           # setuid
+    _f("102755"),                                                           # setgid
+    _f("100664", chemin="/etc/skel/.config/autostart/rclonefox.desktop"),  # g+w
+    _f("100646", chemin="/usr/share/rclonefox/x"),                          # o+w
+    _f("60644", chemin="/usr/share/rclonefox/disque"),                      # peripherique bloc
+    _f("10644", chemin="/usr/share/rclonefox/fifo"),                        # fifo
+    _f(g="wheel"),                                                          # proprietaire
+    _f(u="livv"),
+    _f(chemin="/usr/lib/systemd/system/evil.service"),                      # hors liste
+    _f(chemin="/usr/share/rclonefox/../../../etc/sudoers"),
+    "100755\troot\troot\t\t/usr/bin/rclonefox\tde trop\n",                 # decoupage casse
+])
+def test_fichier_piege_refuse(tmp_path, piege):
+    p = _juger(tmp_path, _controles()[1], SAIN_FICHIERS + piege)
+    assert p.returncode != 0, piege
+
+
+def test_controle_voit_les_declencheurs_de_fichiers_et_les_capacites():
+    code = _code(BUILD)
+    assert "--scripts --triggers --filetriggers" in code
+    for etiquette in ("%{FILECAPS}", "%{FILEUSERNAME}", "%{FILEGROUPNAME}",
+                      "%{OBSOLETES}", "%{CONFLICTS}", "%{PROVIDENAME}"):
+        assert etiquette in code, etiquette
