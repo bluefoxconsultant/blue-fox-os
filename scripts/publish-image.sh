@@ -46,6 +46,8 @@
 # Enchainement (miroir de l'ancien pipeline CI) :
 #   1. RPM welcome        <- scripts/build-welcome-rpm.sh
 #   2. stage du RPM       <- files/usr/share/bluefox/rpm-staging/
+#  2c. RPM rclonefox      <- scripts/build-rclonefox-rpm.sh (derniere version
+#                            publiee en amont, etiquetee sur l'image)
 #   3. branding + KDE     <- scripts/build_branded_iso.sh (BUILD=0)
 #   4. build + push + sig <- bluebuild
 #  4b. porte canari       <- la politique de l'image PUBLIEE, avec son propre
@@ -286,6 +288,23 @@ log "    $(basename "$RPM_SRC") -> bluefox-welcome.noarch.rpm"
 log "2b/7 stage du RPM Tailscale (telechargement avec reprises)"
 python3 "${WORKDIR}/scripts/stage_tailscale_rpm.py" "${WORKDIR}/files" \
     || die "stage du RPM Tailscale impossible"
+
+# --- 2c. rclonefox, derniere version publiee --------------------------------
+# Choix d'Olivier (2026-12-21) : chaque image embarque la DERNIERE version de
+# rclonefox, lue en amont a chaque construction. La version n'etant dans aucun
+# fichier du depot, la revision git ne la dit pas : on la pose en etiquette
+# (recipes -> ${BF_RCLONEFOX_VERSION}) et l'etape 7 la relit sur l'image publiee.
+log "2c/7 build + stage du RPM rclonefox (derniere version publiee)"
+SLUG="$SLUG" ./scripts/build-rclonefox-rpm.sh \
+    || die "RPM rclonefox impossible a construire"
+rm -f "${RPM_STAGING}"/rclonefox*.rpm
+RCLONEFOX_SRC="$(find "${WORKDIR}/rclonefox/build/RPMS/x86_64" -name 'rclonefox-*.x86_64.rpm' -print -quit)"
+[ -n "$RCLONEFOX_SRC" ] || die "RPM rclonefox introuvable apres build-rclonefox-rpm.sh"
+cp "$RCLONEFOX_SRC" "${RPM_STAGING}/rclonefox.rpm"
+BF_RCLONEFOX_VERSION="$(sed -n 's/^version=//p' "${WORKDIR}/rclonefox/build/RPMS/x86_64/rclonefox.provenance")"
+[ -n "$BF_RCLONEFOX_VERSION" ] || die "version de rclonefox illisible dans rclonefox.provenance"
+export BF_RCLONEFOX_VERSION
+log "    $(basename "$RCLONEFOX_SRC") -> rclonefox.rpm ($(sed -n 's/^commit=//p' "${WORKDIR}/rclonefox/build/RPMS/x86_64/rclonefox.provenance"))"
 
 # --- 2b. stage de bfos_apply.py --------------------------------------------
 # bluefox-policy-sync reutilise le rendu des listes Flatpak de
@@ -841,7 +860,24 @@ verifiable vers son commit source (#23810)."
 Un litteral « \${BF_GIT_REVISION} » signale une recipe qui declare l'etiquette
 sans que la variable soit exportee au moment du build."
 
-log "OK — ${IMAGE} publie, signe, atteste, revision ${BF_GIT_REVISION}."
+# Meme relecture pour la version de rclonefox (etape 2c) : elle n'est dans aucun
+# fichier du depot, l'etiquette est la seule trace de ce que l'image porte.
+RCLONEFOX_LABEL=""
+if command -v skopeo >/dev/null 2>&1; then
+    RCLONEFOX_LABEL="$(skopeo inspect "docker://${IMAGE}" 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("Labels",{}).get("io.github.bluefoxconsultant.rclonefox.version",""))' 2>/dev/null || true)"
+fi
+if [ -z "$RCLONEFOX_LABEL" ]; then
+    RCLONEFOX_LABEL="$(podman image inspect --format '{{ index .Config.Labels "io.github.bluefoxconsultant.rclonefox.version" }}' "$IMAGE" 2>/dev/null || true)"
+fi
+[ "$RCLONEFOX_LABEL" = "$BF_RCLONEFOX_VERSION" ] || die \
+    "version de rclonefox incoherente sur ${IMAGE} :
+  attendu : ${BF_RCLONEFOX_VERSION}
+  publie  : ${RCLONEFOX_LABEL:-<etiquette absente>}
+Un litteral « \${BF_RCLONEFOX_VERSION} » signale une recipe qui declare
+l'etiquette sans que la variable soit exportee au moment du build."
+
+log "OK — ${IMAGE} publie, signe, atteste, revision ${BF_GIT_REVISION}, rclonefox ${BF_RCLONEFOX_VERSION}."
 log "Controle : cosign tree ${IMAGE}  (doit lister Signatures ET Attestations)"
 # SLSA (#23810, dernier point) : l'attestation SPDX dit ce qu'il y a DANS
 # l'image, pas d'ou elle vient. L'etiquette de revision ci-dessus donne le lien

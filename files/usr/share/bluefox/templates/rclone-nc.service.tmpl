@@ -6,10 +6,14 @@ Wants=network-online.target
 [Service]
 Type=notify
 ExecStartPre=/usr/bin/mkdir -p {mount_point}
-ExecStart=/usr/bin/rclone mount bf-nc: {mount_point} --vfs-cache-mode writes --vfs-cache-max-age 24h --dir-cache-time 5m --poll-interval 30s
+ExecStartPre=/usr/bin/rm -f %t/rclonefox/rclone-nc.sock
+ExecStart=/usr/bin/rclone mount bf-nc: {mount_point} --vfs-cache-mode writes --vfs-cache-max-age 24h --dir-cache-time 5m --poll-interval 30s --rc --rc-addr unix://%t/rclonefox/rclone-nc.sock --rc-no-auth
 ExecStop=/bin/fusermount3 -u {mount_point}
 Restart=on-failure
 RestartSec=10
+RuntimeDirectory=rclonefox
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 
 [Install]
 WantedBy=default.target

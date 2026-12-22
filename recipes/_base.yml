@@ -17,6 +17,9 @@ labels:
   # ⚠️ `source` aussi : BlueBuild le derive de la CI et le laisse VIDE en
   # local (cf. recipes/bf.yml). Une revision sans depot ne designe rien.
   org.opencontainers.image.source: "https://github.com/bluefoxconsultant/blue-fox-os"
+  # Version de rclonefox embarquee (scripts/build-rclonefox-rpm.sh), a dupliquer
+  # avec le snippet install-rclonefox-rpm.sh dans chaque recipe tenant.
+  io.github.bluefoxconsultant.rclonefox.version: "${BF_RCLONEFOX_VERSION}"
 
 # Modules communs à appliquer en plus du branding tenant-specific.
 # Les tenants doivent dupliquer cette liste avant d'ajouter leurs overrides.
