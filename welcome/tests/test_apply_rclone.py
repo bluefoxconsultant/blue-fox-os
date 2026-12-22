@@ -283,3 +283,80 @@ def test_montage_par_defaut_de_bf_policy_monte_la_racine(tmp_home: Path, tenant_
     unite = (tmp_home / ".config/systemd/user/rclone-nc-nextcloud.service").read_text()
     assert "rclone mount bf-nc: " in unite
     assert "remote.php" not in unite
+
+
+# --- controle a distance pour rclonefox ------------------------------------
+# rclonefox (livre dans l'image) ne trouve un montage que si l'ExecStart de son
+# unite porte `--rc` et `--rc-addr` (rclonefox/discovery.py, parse_unit). Sans
+# ces drapeaux, un poste neuf affichait une liste vide.
+
+GABARIT_IMAGE = (Path(__file__).resolve().parents[2]
+                 / "files" / "usr" / "share" / "bluefox" / "templates"
+                 / "rclone-nc.service.tmpl")
+
+
+def _execstart(texte: str) -> str:
+    lignes = [l for l in texte.splitlines() if l.startswith("ExecStart=")]
+    assert len(lignes) == 1, lignes
+    return lignes[0]
+
+
+def _unite_principale(tmp_home, tenant_data, monkeypatch, gabarit):
+    monkeypatch.setattr(rclone_mount, "SYSTEMD_UNIT_TMPL", gabarit)
+    ok, msg = apply_rclone_mount(tenant_data, user="u", password="p",
+                                 home=tmp_home, run_systemctl=False)
+    assert ok, msg
+    return (tmp_home / ".config/systemd/user/rclone-nc.service").read_text()
+
+
+@pytest.mark.parametrize("source", ["gabarit de l'image", "repli sans gabarit"])
+def test_unite_principale_expose_sa_socket_rc(tmp_home, tenant_data, monkeypatch, source):
+    gabarit = GABARIT_IMAGE if source == "gabarit de l'image" else Path("/nulle/part.tmpl")
+    texte = _unite_principale(tmp_home, tenant_data, monkeypatch, gabarit)
+    assert _execstart(texte).endswith(
+        " --rc --rc-addr unix://%t/rclonefox/rclone-nc.sock --rc-no-auth")
+    assert "ExecStartPre=/usr/bin/rm -f %t/rclonefox/rclone-nc.sock\n" in texte
+    for directive in ("RuntimeDirectory=rclonefox", "RuntimeDirectoryMode=0700",
+                      "RuntimeDirectoryPreserve=yes"):
+        assert directive + "\n" in texte, directive
+
+
+def test_gabarit_de_l_image_et_repli_ecrivent_la_meme_unite(tmp_home, tenant_data, monkeypatch):
+    """Deux copies de la meme unite : si l'une gagne un drapeau sans l'autre,
+    le comportement depend de la presence du fichier dans l'image."""
+    assert GABARIT_IMAGE.is_file()
+    image = _unite_principale(tmp_home, tenant_data, monkeypatch, GABARIT_IMAGE)
+    repli = _unite_principale(tmp_home, tenant_data, monkeypatch, Path("/nulle/part.tmpl"))
+    assert image == repli
+
+
+def test_chaque_montage_de_session_a_sa_propre_socket(tmp_home, tenant_data):
+    mounts = [
+        {"name": "Projets", "remote_path": "A", "mount_point": str(tmp_home / "A")},
+        {"name": "Archives", "remote_path": "B", "mount_point": str(tmp_home / "B")},
+    ]
+    ok, msg = apply_session_mounts(tenant_data, user="u", password="p",
+                                   mounts=mounts, home=tmp_home, run_systemctl=False)
+    assert ok, msg
+    unit_dir = tmp_home / ".config" / "systemd" / "user"
+    for slug in ("projets", "archives"):
+        texte = (unit_dir / f"rclone-nc-{slug}.service").read_text()
+        sock = f"%t/rclonefox/rclone-nc-{slug}.sock"
+        assert _execstart(texte).endswith(f" --rc --rc-addr unix://{sock} --rc-no-auth")
+        assert f"ExecStartPre=/usr/bin/rm -f {sock}\n" in texte
+        assert "RuntimeDirectoryMode=0700\n" in texte
+        # Preserve : l'arret d'un montage ne doit pas effacer la socket des autres.
+        assert "RuntimeDirectoryPreserve=yes\n" in texte
+
+
+def test_socket_d_un_nom_tres_long_tient_dans_sun_path():
+    """Un chemin de socket unix depasse-t-il 107 octets, rclone ne demarre pas."""
+    a = rclone_mount.rc_socket("rclone-nc-" + "dossier-partage-de-l-equipe-" * 4 + "a")
+    b = rclone_mount.rc_socket("rclone-nc-" + "dossier-partage-de-l-equipe-" * 4 + "b")
+    assert a != b
+    for adresse in (a, b):
+        # uid le plus long possible (2^32 - 2), comme un compte LDAP en aurait.
+        chemin = adresse[len("unix://"):].replace("%t", "/run/user/4294967294")
+        assert len(chemin.encode()) <= 107, chemin
+    court = rclone_mount.rc_socket("rclone-nc-projets")
+    assert court == "unix://%t/rclonefox/rclone-nc-projets.sock"

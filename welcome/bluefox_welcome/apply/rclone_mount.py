@@ -4,6 +4,13 @@ Writes:
 - ~/.config/rclone/rclone.conf with a `bf-nc` remote (vendor=nextcloud)
 - ~/.config/systemd/user/rclone-nc.service that mounts ~/Nextcloud at login
 
+Each unit switches on rclone's remote control on a private unix socket,
+$XDG_RUNTIME_DIR/rclonefox/<unit>.sock, in a folder only the user can enter
+(RuntimeDirectoryMode=0700). That is how rclonefox, shipped in the image,
+finds the mount and shows its upload queue: it reads `--rc-addr` from the
+unit's ExecStart (rclonefox/discovery.py). Same layout as the units rclonefox
+writes itself (docs/reference/mount-units.md upstream).
+
 Then enables the unit so it starts now and on every login.
 
 Security note: the rclone.conf contains the user's Nextcloud password in
@@ -12,6 +19,7 @@ is out of scope for v1 — same trust model as ~/.netrc or stored Akonadi DAV
 credentials. Documented in commit message.
 """
 import base64
+import hashlib
 import logging
 import re
 import shutil
@@ -27,6 +35,42 @@ LOG = logging.getLogger("bluefox-welcome.apply.rclone_mount")
 TEMPLATE_DIR = Path("/usr/share/bluefox/templates")
 RCLONE_CONF_TMPL = TEMPLATE_DIR / "rclone.conf.tmpl"
 SYSTEMD_UNIT_TMPL = TEMPLATE_DIR / "rclone-nc.service.tmpl"
+
+# Dossier des sockets de controle, sous $XDG_RUNTIME_DIR (%t pour systemd).
+# Le nom est celui qu'attend rclonefox : sa version Flatpak ne voit QUE ce
+# dossier-la.
+RC_SOCKET_DIR = "rclonefox"
+
+
+def rc_socket(unit_stem: str) -> str:
+    """Adresse --rc-addr d'une unite : unix://%t/rclonefox/<unite>.sock.
+
+    ⚠️ Un chemin de socket unix ne depasse pas 107 octets. Sous
+    /run/user/<uid>/rclonefox/ il reste ~70 caracteres au nom : un nom de
+    montage tres long est donc raccourci, avec une empreinte pour que deux
+    montages ne partagent jamais une socket.
+    """
+    nom = unit_stem
+    if len(nom) > 60:
+        nom = nom[:50] + "-" + hashlib.sha1(unit_stem.encode()).hexdigest()[:8]
+    return f"unix://%t/{RC_SOCKET_DIR}/{nom}.sock"
+
+
+def _rc_lines(unit_stem: str) -> tuple[str, str, str]:
+    """(ExecStartPre de menage, drapeaux rc, directives RuntimeDirectory)."""
+    adresse = rc_socket(unit_stem)
+    chemin = adresse[len("unix://"):]
+    # rclone refuse de demarrer si le fichier de socket existe deja (reste
+    # d'un plantage) : on le retire avant chaque demarrage.
+    menage = f"ExecStartPre=/usr/bin/rm -f {chemin}\n"
+    drapeaux = f" --rc --rc-addr {adresse} --rc-no-auth"
+    # 0700 : seul l'usager entre dans le dossier, donc seul lui joint la
+    # socket (d'ou --rc-no-auth). Preserve : sans lui, l'arret d'UN montage
+    # effacerait le dossier, et les sockets des autres avec.
+    runtime = ("RuntimeDirectory=rclonefox\n"
+               "RuntimeDirectoryMode=0700\n"
+               "RuntimeDirectoryPreserve=yes\n")
+    return menage, drapeaux, runtime
 
 
 def _obscure_password(password: str) -> str:
@@ -90,12 +134,17 @@ def _render_systemd_unit(mount_point: str) -> str:
             "[Service]\n"
             "Type=notify\n"
             "ExecStartPre=/usr/bin/mkdir -p {mount_point}\n"
+            "ExecStartPre=/usr/bin/rm -f %t/rclonefox/rclone-nc.sock\n"
             "ExecStart=/usr/bin/rclone mount bf-nc: {mount_point} "
             "--vfs-cache-mode writes --vfs-cache-max-age 24h "
-            "--dir-cache-time 5m --poll-interval 30s\n"
+            "--dir-cache-time 5m --poll-interval 30s "
+            "--rc --rc-addr unix://%t/rclonefox/rclone-nc.sock --rc-no-auth\n"
             "ExecStop=/bin/fusermount3 -u {mount_point}\n"
             "Restart=on-failure\n"
             "RestartSec=10\n"
+            "RuntimeDirectory=rclonefox\n"
+            "RuntimeDirectoryMode=0700\n"
+            "RuntimeDirectoryPreserve=yes\n"
             "\n"
             "[Install]\n"
             "WantedBy=default.target\n"
@@ -182,9 +231,14 @@ def chemin_distant(remote_path: str, user: str) -> str:
     return p
 
 
-def _render_session_unit(remote_path: str, mount_point: str) -> str:
-    """Render a per-mount systemd --user unit for a bf-nc:<remote_path> mount."""
+def _render_session_unit(remote_path: str, mount_point: str,
+                         unit_stem: str = "rclone-nc") -> str:
+    """Render a per-mount systemd --user unit for a bf-nc:<remote_path> mount.
+
+    `unit_stem` (the unit file name without .service) names the rc socket.
+    """
     remote = "bf-nc:" + remote_path.strip("/")
+    menage, drapeaux, runtime = _rc_lines(unit_stem)
     return (
         "[Unit]\n"
         "Description=Blue Fox OS - Nextcloud rclone mount ({mp})\n"
@@ -194,16 +248,19 @@ def _render_session_unit(remote_path: str, mount_point: str) -> str:
         "[Service]\n"
         "Type=notify\n"
         "ExecStartPre=/usr/bin/mkdir -p {mp}\n"
+        "{menage}"
         "ExecStart=/usr/bin/rclone mount {remote} {mp} "
         "--vfs-cache-mode writes --vfs-cache-max-age 24h "
-        "--dir-cache-time 5m --poll-interval 30s\n"
+        "--dir-cache-time 5m --poll-interval 30s{drapeaux}\n"
         "ExecStop=/bin/fusermount3 -u {mp}\n"
         "Restart=on-failure\n"
         "RestartSec=10\n"
+        "{runtime}"
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n"
-    ).format(remote=remote, mp=mount_point)
+    ).format(remote=remote, mp=mount_point, menage=menage,
+             drapeaux=drapeaux, runtime=runtime)
 
 
 def apply_session_mounts(
@@ -264,7 +321,8 @@ def apply_session_mounts(
 
             unit_name = f"rclone-nc-{slug}.service"
             (systemd_user_dir / unit_name).write_text(
-                _render_session_unit(remote_path, str(mp)))
+                _render_session_unit(remote_path, str(mp),
+                                     unit_name.removesuffix(".service")))
             units.append(unit_name)
             applied.append(f"{slug}→{mp}")
 

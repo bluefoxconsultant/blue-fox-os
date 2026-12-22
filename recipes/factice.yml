@@ -15,6 +15,9 @@ labels:
   # ⚠️ `source` aussi : BlueBuild le derive de la CI et le laisse VIDE en
   # local (cf. recipes/bf.yml). Une revision sans depot ne designe rien.
   org.opencontainers.image.source: "https://github.com/bluefoxconsultant/blue-fox-os"
+  # Version de rclonefox embarquee : lue en amont a chaque construction
+  # (scripts/build-rclonefox-rpm.sh), relue par l'etape 7 de publish-image.sh.
+  io.github.bluefoxconsultant.rclonefox.version: "${BF_RCLONEFOX_VERSION}"
 
 modules:
 
@@ -110,6 +113,9 @@ modules:
       # recipes/bf.yml pour le rationale et la resolution a deux racines.
       - for D in "${CONFIG_DIRECTORY}/scripts" "${CONFIG_DIRECTORY}/files/scripts"; do [ -f "$D/install-welcome-rpm.sh" ] && exec bash "$D/install-welcome-rpm.sh"; done; echo "ERREUR - install-welcome-rpm.sh introuvable sous ${CONFIG_DIRECTORY}" >&2; exit 1
       - for D in "${CONFIG_DIRECTORY}/scripts" "${CONFIG_DIRECTORY}/files/scripts"; do [ -f "$D/install-tailscale-rpm.sh" ] && exec bash "$D/install-tailscale-rpm.sh"; done; echo "ERREUR - install-tailscale-rpm.sh introuvable sous ${CONFIG_DIRECTORY}" >&2; exit 1
+      # rclonefox (derniere version publiee, RPM signe BFOS) : signature
+      # verifiee avant installation, voir files/scripts/install-rclonefox-rpm.sh.
+      - for D in "${CONFIG_DIRECTORY}/scripts" "${CONFIG_DIRECTORY}/files/scripts"; do [ -f "$D/install-rclonefox-rpm.sh" ] && exec bash "$D/install-rclonefox-rpm.sh"; done; echo "ERREUR - install-rclonefox-rpm.sh introuvable sous ${CONFIG_DIRECTORY}" >&2; exit 1
       # Refresh fontconfig cache pour Lexend hand-baked (cf bf.yml).
       - fc-cache -f /usr/share/fonts/lexend/
       # firefox : retrait CONDITIONNEL (#28637). La base kinoite-main a cesse de
@@ -189,6 +195,8 @@ modules:
     user:
       enabled:
         - bluefox-lock-reload.path
+        # Postes installes avant rclonefox : socket rc et demarrage auto, une fois.
+        - bluefox-rclonefox-migrer.service
 
   # Depots Fedora visibles a bootc-image-builder (#23941, mesure du 2026-11-20) :
   # Fedora 45 les range dans /usr/share/dnf5/repos.d, que BIB ne lit pas. Sans
