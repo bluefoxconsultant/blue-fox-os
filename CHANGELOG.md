@@ -31,6 +31,13 @@ Format : [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning Ca
 
 ### Changed
 
+**Dépôt de paquets Blue Fox de confiance ; rclonefox en vient, panelicious installé d'office** (choix d'Olivier, 2026-12-31) :
+- Les trois images inscrivent le dépôt de paquets Blue Fox (rclonefox, panelicious, jellyfox, bluefox-sos) dans `/etc/yum.repos.d/bluefox.repo` : clé « Blue Fox - paquets Linux » épinglée en dépôt (`546C 47E9 6057 A946 0682 11C8 FA8D E51B 53A8 37AD`, SHA-256 vérifié, empreinte relue par gpg), `gpgcheck=1`, `repo_gpgcheck=1`, clé lue en local (`files/scripts/setup-bluefox-repo.sh`). Sur un poste, `rpm-ostree install jellyfox` marche donc sans rien importer.
+- rclonefox vient désormais de ce dépôt (0.10.0 à ce jour) dans bf, bf-surface et factice ; panelicious est installé d'office dans bf et bf-surface. Chaque paquet installé est relu : sa signature doit porter l'empreinte de la clé du dépôt, sinon la construction échoue. Éprouvé dans Fedora 45 contre le vrai dépôt : installation saine acceptée, clé altérée et paquet d'un autre dépôt (`tree`, signé Fedora) refusés.
+- Retirés : le rebâti maison depuis l'amont (`scripts/build-rclonefox-rpm.sh`, `rclonefox/rclonefox.spec`, `files/scripts/install-rclonefox-rpm.sh`), l'étape 2c de `publish-image.sh` et l'étiquette `io.github.bluefoxconsultant.rclonefox.version` (la version se lit sur le poste : `rpm -q rclonefox`). Le démarrage automatique dans `/etc/skel`, que le paquet du dépôt ne pose pas, est posé par le script, et `bluefox-rclonefox-migrer` continue de le copier.
+- ⚠️ Limite : la chaîne maison refusait, avant de signer, un paquet rclonefox forgé (scriptlet, `Obsoletes`, chemins hors liste, setuid, capacités…). Le pipeline du dépôt de paquets ne fait pas ce contrôle ; la confiance repose maintenant sur sa clé de signature et sur le code de rclonefox.
+- Les paquets installés ne se mettent à jour qu'à la republication hebdomadaire de l'image.
+
 **Verrouillage d'écran piloté par la politique** (#27109, lot 3) :
 - `bluefox-policy-sync` applique `policies.auto_lock_minutes` (1 à 1440, défaut Odoo 15) : groupe `[Daemon][$i]` de `/etc/xdg/kscreenlockerrc` (`Autolock`, `Timeout`, `Lock`, `LockGrace=5`, `LockOnResume`, `RequirePassword`), immuable et grisé dans les Paramètres. 0 rend la main à la personne ; clé absente ou invalide, rien ne change.
 - Le fichier est régénéré depuis `/usr/etc/xdg/kscreenlockerrc` (l'image y livre le fond) : une altération locale est défaite et notée « réglage local rétabli » dans `policy-sync.json`.

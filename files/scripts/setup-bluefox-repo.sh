@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# files/scripts/setup-bluefox-repo.sh — inscrit le depot de paquets Blue Fox
+# (rclonefox, panelicious, jellyfox, bluefox-sos) comme depot DE CONFIANCE de
+# l'image, puis installe les paquets nommes en arguments.
+#
+#     setup-bluefox-repo.sh rclonefox panelicious
+#
+# Execute DANS l'image, par le module `script` des recipes, APRES le module
+# `files` (le demarrage automatique de rclonefox est pose dans /etc/skel ici,
+# donc apres la copie de files/etc).
+#
+# Remplace la chaine maison du 2026-12 (scripts/build-rclonefox-rpm.sh +
+# install-rclonefox-rpm.sh) : rclonefox venait de l'amont, rebati et signe par
+# la cle Blue Fox OS. Le depot de paquets publie deja rclonefox, signe par sa
+# propre cle, et il etait en avance (0.10.0 contre 0.8.0 dans l'image).
+#
+# Le depot reste inscrit sur les postes : `rpm-ostree install jellyfox` y marche
+# sans rien importer. Les paquets INSTALLES ICI, eux, ne se mettent a jour qu'a
+# la republication de l'image (bfos-maj-images.timer, hebdomadaire).
+set -euo pipefail
+
+KEY_SRC="$(dirname "$0")/keys/bluefox-paquets.asc"
+KEY_DST="/etc/pki/rpm-gpg/RPM-GPG-KEY-bluefox-paquets"
+REPO_FILE="/etc/yum.repos.d/bluefox.repo"
+DEPOT_URL="https://nextcloud.bluefox.quebec/public.php/dav/files/pTRfqq6YeNSMfNB"
+SKEL_AUTOSTART="/etc/skel/.config/autostart/rclonefox.desktop"
+
+# Ancre de confiance epinglee. L'empreinte est celle que publie le LISEZMOI du
+# depot (« Blue Fox - paquets Linux ») ; recoupee le 2026-12-31 contre la copie
+# servie par le depot et la copie de la machine de publication (memes octets),
+# et contre la signature de repodata/repomd.xml de fedora45 (bonne).
+# KEY_SHA256 est ce qui est VERIFIE a coup sur (coreutils) ; l'empreinte l'est
+# quand gpg peut tourner. Une rotation change les deux ensemble.
+KEY_FPR="546C47E96057A946068211C8FA8DE51B53A837AD"
+KEY_SHA256="d0dfb2147fbf5ad81f26811cede60f710985357fd9d1644b7782717f8e742044"
+KEY_FPR_LOWER="$(printf '%s' "$KEY_FPR" | tr 'A-Z' 'a-z')"
+KEY_ID_LEGACY="${KEY_FPR_LOWER: -8}"
+
+log() { echo "[bluefox-repo] $*"; }
+die() { echo "[bluefox-repo] ERREUR: $*" >&2; exit 1; }
+
+[ "$#" -gt 0 ] || die "aucun paquet nomme : l'appel de la recipe doit les lister"
+for P in "$@"; do
+    case "$P" in
+        *[!a-z0-9._+-]*|"") die "nom de paquet refuse : « ${P} »" ;;
+    esac
+done
+
+# --- 1. cle : presence + digest + empreinte -------------------------------
+[ -f "$KEY_SRC" ] || die "cle absente : ${KEY_SRC}"
+ACTUAL_SHA="$(sha256sum "$KEY_SRC" | cut -d' ' -f1)"
+[ "$ACTUAL_SHA" = "$KEY_SHA256" ] || die \
+    "digest de la cle inattendu.
+  attendu : ${KEY_SHA256}
+  obtenu  : ${ACTUAL_SHA}
+Une rotation de la cle du depot se recoupe (LISEZMOI du depot, machine de
+publication) AVANT de changer KEY_SHA256 et KEY_FPR ici."
+
+# gpg meurt dans un container bootc sans GNUPGHOME jetable (/root -> var/roothome,
+# /var vide a la construction). Jamais de 2>/dev/null : la panne doit se lire.
+if command -v gpg >/dev/null 2>&1; then
+    GPG_HOME="$(mktemp -d)"
+    GPG_ERR="$(mktemp)"
+    if GPG_FPR="$(GNUPGHOME="$GPG_HOME" gpg --show-keys --with-colons "$KEY_SRC" \
+            2>"$GPG_ERR" | awk -F: '/^fpr:/ {print $10; exit}')" \
+       && [ -n "$GPG_FPR" ]; then
+        [ "$GPG_FPR" = "$KEY_FPR" ] || die \
+            "empreinte de la cle inattendue (attendu ${KEY_FPR}, obtenu ${GPG_FPR})"
+        log "empreinte verifiee : ${KEY_FPR}"
+    else
+        log "⚠️ gpg n'a pas pu lire la cle ; verification limitee au digest sha256 :"
+        sed 's/^/    gpg: /' "$GPG_ERR" >&2
+    fi
+    rm -rf "$GPG_HOME" "$GPG_ERR"
+else
+    log "gpg absent ; verification limitee au digest sha256"
+fi
+
+# --- 2. import ------------------------------------------------------------
+install -D -m 0644 "$KEY_SRC" "$KEY_DST"
+rpm --import "$KEY_DST"
+# rpm 6 nomme la cle d'apres l'empreinte COMPLETE, rpm 4/5 d'apres ses 8
+# derniers hex : on accepte les deux.
+rpm -q gpg-pubkey --qf '%{VERSION}\n' | grep -qiE "^(${KEY_FPR_LOWER}|${KEY_ID_LEGACY})\$" \
+    || die "la cle ${KEY_FPR_LOWER} n'apparait pas dans le trousseau rpm apres import.
+Trousseau actuel :
+$(rpm -q gpg-pubkey --qf '  %{VERSION}\n' || true)"
+log "cle importee dans le trousseau rpm"
+
+# --- 3. depot durci -------------------------------------------------------
+# $releasever reste LITTERAL dans le fichier : dnf/rpm-ostree le resout, au
+# build comme sur le poste. Le depot porte fedora44 et fedora45.
+cat > "$REPO_FILE" <<EOF
+# Ecrit par files/scripts/setup-bluefox-repo.sh (Blue Fox OS).
+# Depot de paquets Blue Fox : rclonefox, panelicious, jellyfox, bluefox-sos.
+[bluefox]
+name=Blue Fox - paquets Linux
+baseurl=${DEPOT_URL}/rpm/fedora\$releasever/
+enabled=1
+type=rpm-md
+# Paquets ET metadonnees verifies contre la cle epinglee (pas de fetch de cle).
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file://${KEY_DST}
+# Depot injoignable = erreur franche, jamais une image amputee en silence.
+skip_if_unavailable=0
+EOF
+log "ecrit ${REPO_FILE}"
+
+# --- 4. joignabilite ------------------------------------------------------
+# rpm-ostree echouerait aussi, mais sans nommer la cause. Un 404 ici = l'arbre
+# fedora<N> de cette Fedora n'est pas encore publie dans le depot.
+RELEASEVER="$(rpm -E %fedora)"
+REPOMD="${DEPOT_URL}/rpm/fedora${RELEASEVER}/repodata/repomd.xml"
+if ! CURL_ERR="$(curl -fsS -o /dev/null --retry 5 --retry-all-errors --max-time 60 "$REPOMD" 2>&1)"; then
+    die "depot de paquets Blue Fox injoignable pour Fedora ${RELEASEVER} : ${REPOMD}
+${CURL_ERR}
+Un 404 dit que le depot ne publie pas encore pour Fedora ${RELEASEVER}."
+fi
+log "depot joignable pour Fedora ${RELEASEVER}"
+
+# --- 5. installation ------------------------------------------------------
+rpm-ostree install "$@"
+for P in "$@"; do
+    rpm -q "$P" >/dev/null || die "${P} absent apres rpm-ostree install"
+    # Le paquet installe doit porter la signature de NOTRE cle, pas seulement
+    # une signature : gpgcheck=1 l'exige deja, on ne s'y fie pas (un paquet du
+    # meme nom ailleurs, ou un depot mal ecrit, passerait sinon en silence).
+    # rpm 6 laisse les anciens tags vides : la signature vit dans %{OPENPGP}
+    # (base64), et son paquet porte l'empreinte de l'emetteur (sous-paquet 33).
+    SIG_HEX="$(rpm -q --qf '%{OPENPGP}' "$P" | base64 -d | od -An -tx1 | tr -d ' \n')" \
+        || die "signature de ${P} illisible"
+    case "$SIG_HEX" in
+        *"$KEY_FPR_LOWER"*) ;;
+        *) die "${P} n'est pas signe par la cle du depot Blue Fox (${KEY_FPR})" ;;
+    esac
+    log "installe, signe par la cle du depot : $(rpm -q --qf '%{NAME} %{VERSION}-%{RELEASE}' "$P")"
+done
+
+# --- 6. demarrage automatique de rclonefox --------------------------------
+# rclonefox lit son reglage « demarrer a la connexion » dans
+# ~/.config/autostart/rclonefox.desktop : une entree /etc/xdg/autostart le
+# lancerait sans que la case soit cochee. Le paquet maison posait ce fichier
+# dans /etc/skel ; celui du depot ne le fait pas, et
+# bluefox-rclonefox-migrer le copie depuis /etc/skel sur les postes deja
+# installes. Contenu identique a celui que l'appli ecrit quand on coche la case.
+case " $* " in
+    *" rclonefox "*)
+        install -d "$(dirname "$SKEL_AUTOSTART")"
+        cat > "$SKEL_AUTOSTART" <<'DEMARRAGE'
+[Desktop Entry]
+Type=Application
+Name=rclonefox
+Comment=Upload queue monitor for rclone mounts
+Exec=rclonefox --tray
+Icon=io.github.bluefoxconsultant.rclonefox
+X-KDE-autostart-phase=2
+DEMARRAGE
+        log "demarrage automatique de rclonefox pose dans ${SKEL_AUTOSTART}"
+        ;;
+esac
