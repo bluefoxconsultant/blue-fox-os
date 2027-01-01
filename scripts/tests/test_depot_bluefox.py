@@ -7,9 +7,9 @@ panelicious est installe d'office dans bf et bf-surface.
 
 Le script est EXECUTE, pas relu : rpm, rpm-ostree et curl sont remplaces par
 des doublures dans un PATH jetable, et tout ce qu'il ecrit va sous une racine
-jetable (BFOS_RACINE). Les signatures lues par le controle sont de vraies
-valeurs %{OPENPGP}, capturees le 2026-12-31 dans fedora:45 : rclonefox 0.10.0
-du depot (signe par sa cle) et bash (signe par Fedora). La relecture adverse 1
+jetable (BFOS_RACINE). Les signatures lues par le controle sont les vraies
+lignes %{OPENPGP:pgpsig} de rpm 6.1, mesurees le 2026-12-31 dans fedora:45 :
+rclonefox 0.10.0 du depot (signe par sa cle) et bash (signe par Fedora). La relecture adverse 1
 a montre qu'un essai qui cherche des chaines dans le script laisse passer
 `gpgcheck=0`, un `die` change en `log`, un digest jamais compare, un echec
 d'installation avale : chacun de ces mutants fait echouer un essai ci-dessous.
@@ -31,9 +31,8 @@ SCRIPTS = REPO / "files" / "scripts"
 SCRIPT = SCRIPTS / "setup-bluefox-repo.sh"
 CLE = SCRIPTS / "keys" / "bluefox-paquets.asc"
 PUBLISH = REPO / "scripts" / "publish-image.sh"
-DONNEES = Path(__file__).resolve().parent / "donnees"
-SIG_DEPOT = (DONNEES / "openpgp-rclonefox-0.10.0.b64").read_text().strip()
-SIG_FEDORA = (DONNEES / "openpgp-bash-fedora45.b64").read_text().strip()
+SIG_DEPOT = "RSA/SHA512, Sun Dec 27 00:23:01 2026, Key ID fa8de51b53a837ad"
+SIG_FEDORA = "RSA/SHA256, Thu Jul 16 01:19:54 2026, Key ID 655a4b02f577861e"
 
 # Recoupee le 2026-12-31 : LISEZMOI du depot, copie servie, copie de la machine
 # de publication, signature de rpm/fedora45/repodata/repomd.xml. Dupliquee ici
@@ -58,6 +57,8 @@ DEPOT_ATTENDU = {
     "repo_gpgcheck": "1",
     "gpgkey": "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-bluefox-paquets",
     "includepkgs": " ".join(DU_DEPOT),
+    # 1 et pas 0 (mesure) : avec 0, dnf5 non interactif echoue en entier
+    # chaque jour (bluefox-refresh-md) et bootc-image-builder ne bat plus l'ISO.
     "skip_if_unavailable": "1",
 }
 
@@ -76,12 +77,12 @@ RPM = r"""#!/bin/bash
 # Doublure de rpm : juste ce que setup-bluefox-repo.sh appelle.
 echo "rpm $*" >> "$TRACE"
 if [ "$1" = "--import" ]; then exit 0; fi
-if [ "$1" = "-E" ]; then echo 45; exit 0; fi
+if [ "$1" = "-E" ]; then echo "${STUB_FEDORA:-45}"; exit 0; fi
 if [ "$1" = "-q" ] && [ "$2" = "gpg-pubkey" ]; then echo "$STUB_TROUSSEAU"; exit 0; fi
 if [ "$1" = "-q" ] && [ "$2" = "--qf" ]; then
     P="$4"
     case "$3" in
-        %{OPENPGP}) V="STUB_SIG_${P//-/_}"; printf '%s' "${!V-$SIG_DEPOT}"; exit 0 ;;
+        *OPENPGP:pgpsig*) V="STUB_SIG_${P//-/_}"; S="${!V-$SIG_DEPOT}"; [ -n "$S" ] && printf '%b\n' "$S"; exit 0 ;;
         *) echo "$P 1.0-1.fc45"; exit 0 ;;
     esac
 fi
@@ -154,6 +155,17 @@ def test_installation_saine(tmp_path):
     assert (racine / "etc/skel/.config/autostart/rclonefox.desktop").read_text() == AUTOSTART
     assert (racine / "etc/pki/rpm-gpg/RPM-GPG-KEY-bluefox-paquets").read_bytes() == CLE.read_bytes()
     assert p.stdout.count("signe par la cle du depot") == 2
+    cle = racine / "etc/pki/rpm-gpg/RPM-GPG-KEY-bluefox-paquets"
+    assert f"rpm --import {cle}\n" in trace
+    assert "/rpm/fedora45/repodata/repomd.xml" in trace
+
+
+def test_la_sonde_suit_la_version_de_fedora(tmp_path):
+    """Au passage a Fedora 46, la sonde doit viser fedora46 (et echouer
+    clairement tant que le depot ne le publie pas), pas un fedora45 fige."""
+    p, _, trace = _jouer(tmp_path, "rclonefox", STUB_FEDORA="46", STUB_CURL_RC="22")
+    assert p.returncode != 0 and "Fedora 46" in p.stderr
+    assert "/rpm/fedora46/repodata/repomd.xml" in trace and "fedora45" not in trace
 
 
 def test_paquet_signe_par_une_autre_cle_refuse(tmp_path):
@@ -162,10 +174,19 @@ def test_paquet_signe_par_une_autre_cle_refuse(tmp_path):
     assert "panelicious n'est pas signe par la cle du depot" in p.stderr
 
 
-@pytest.mark.parametrize("sig", ["", "(none)"])
-def test_paquet_sans_signature_refuse(tmp_path, sig):
+@pytest.mark.parametrize("sig", [
+    "",                                                       # aucune signature
+    "(none)",
+    SIG_DEPOT + "\\n" + SIG_FEDORA,                          # la notre ET une autre
+    "RSA/SHA512, Sun Dec 27 00:23:01 2026, Key ID 0000000053a837ad",   # 8 derniers hex seuls
+    "RSA/SHA512, Sun Dec 27 00:23:01 2026, Key ID fa8de51b53a837adff",  # notre ID en prefixe
+    "RSA/SHA512, Sun Dec 27 00:23:01 2026, Key fingerprint "
+    "546c47e96057a946068211c8fa8de51b53a837ad",                # format inconnu
+])
+def test_signature_autre_que_la_seule_notre_refusee(tmp_path, sig):
     p, _, _ = _jouer(tmp_path, "rclonefox", STUB_SIG_rclonefox=sig)
-    assert p.returncode != 0 and "rclonefox" in p.stderr
+    assert p.returncode != 0
+    assert "rclonefox n'est pas signe par la cle du depot" in p.stderr
 
 
 def test_echec_de_rpm_ostree_fait_echouer(tmp_path):

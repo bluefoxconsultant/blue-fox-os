@@ -44,6 +44,7 @@ KEY_FPR="546C47E96057A946068211C8FA8DE51B53A837AD"
 KEY_SHA256="d0dfb2147fbf5ad81f26811cede60f710985357fd9d1644b7782717f8e742044"
 KEY_FPR_LOWER="$(printf '%s' "$KEY_FPR" | tr 'A-Z' 'a-z')"
 KEY_ID_LEGACY="${KEY_FPR_LOWER: -8}"
+KEY_ID16="${KEY_FPR_LOWER: -16}"
 
 log() { echo "[bluefox-repo] $*"; }
 die() { echo "[bluefox-repo] ERREUR: $*" >&2; exit 1; }
@@ -117,12 +118,16 @@ gpgcheck=1
 repo_gpgcheck=1
 gpgkey=file://${KEY_DST}
 includepkgs=${PAQUETS_DU_DEPOT}
-# Depot injoignable ou metadonnees refusees = depot SAUTE, pas la commande.
-# Avec 0, dnf5 sans reponse humaine (bluefox-refresh-md.service, chaque jour)
-# refuse d'importer la cle des metadonnees et TOUTE la commande echoue (code 1,
-# mesure le 2026-12-31 dans fedora:45). A la construction, l'echec reste franc :
-# la joignabilite est sondee ci-dessous, et un depot saute ne fournit aucun des
-# paquets demandes, que rpm-ostree refuse alors d'installer.
+# skip_if_unavailable=1, pour dnf5 et pour l'ISO (rpm-ostree l'ignore) :
+# - dnf5 sans reponse humaine (bluefox-refresh-md.service, chaque jour) refuse
+#   d'importer la cle des metadonnees ; avec 0, TOUTE la commande echouait
+#   (code 1, mesure dans fedora:45). Avec 1, seul ce depot est saute.
+# - bootc-image-builder (osbuild) lit /etc/yum.repos.d de l'image mais cherche
+#   la gpgkey file:// dans SON conteneur : avec 0, l'ISO ne se batissait plus
+#   (RepoError, mesure, relecture adverse 2). Ne PAS repasser a 0.
+# - rpm-ostree ne s'en sert pas : depot injoignable ou cle refusee = echec
+#   franc, a la construction comme sur un poste qui a superpose un paquet du
+#   depot (ses mises a jour attendent alors le retour du depot).
 skip_if_unavailable=1
 EOF
 log "ecrit ${REPO_FILE}"
@@ -143,17 +148,21 @@ log "depot joignable pour Fedora ${RELEASEVER}"
 rpm-ostree install "$@"
 for P in "$@"; do
     rpm -q "$P" >/dev/null || die "${P} absent apres rpm-ostree install"
-    # Le paquet installe doit porter la signature de NOTRE cle, pas seulement
-    # une signature : gpgcheck=1 l'exige deja, on ne s'y fie pas (un paquet du
-    # meme nom ailleurs, ou un depot mal ecrit, passerait sinon en silence).
-    # rpm 6 laisse les anciens tags vides : la signature vit dans %{OPENPGP}
-    # (base64), et son paquet porte l'empreinte de l'emetteur (sous-paquet 33).
-    SIG_HEX="$(rpm -q --qf '%{OPENPGP}' "$P" | base64 -d | od -An -tx1 | tr -d ' \n')" \
-        || die "signature de ${P} illisible"
-    case "$SIG_HEX" in
-        *"$KEY_FPR_LOWER"*) ;;
-        *) die "${P} n'est pas signe par la cle du depot Blue Fox (${KEY_FPR})" ;;
-    esac
+    # Le paquet installe doit etre signe par NOTRE cle, et par elle seule.
+    # gpgcheck=1 ne le garantit pas : mesure sous rpm-ostree (relecture
+    # adverse 2), un paquet signe par N'IMPORTE QUELLE cle du trousseau est
+    # accepte, quelle que soit la ligne gpgkey= de son depot. Ce controle est
+    # donc la seule liaison paquet -> cle du depot, a la construction.
+    # %{OPENPGP:pgpsig} rend une ligne par signature, avec la cle qui a servi
+    # a la verifier (« RSA/SHA512, <date>, Key ID fa8de51b53a837ad », rpm 6.1,
+    # mesure le 2026-12-31). Aucune ligne, ou une seule ligne qui ne finit pas
+    # par NOTRE Key ID (autre cle, format inconnu) = refus.
+    SIGS="$(rpm -q --qf '[%{OPENPGP:pgpsig}\n]' "$P")" || die "signature de ${P} illisible"
+    [ -n "$SIGS" ] || die "${P} n'est pas signe par la cle du depot Blue Fox (aucune signature)"
+    if printf '%s\n' "$SIGS" | grep -qvE "Key ID ${KEY_ID16}\$"; then
+        die "${P} n'est pas signe par la cle du depot Blue Fox (${KEY_FPR}) :
+${SIGS}"
+    fi
     log "installe, signe par la cle du depot : $(rpm -q --qf '%{NAME} %{VERSION}-%{RELEASE}' "$P")"
 done
 
