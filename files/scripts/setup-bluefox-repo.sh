@@ -20,10 +20,19 @@
 set -euo pipefail
 
 KEY_SRC="$(dirname "$0")/keys/bluefox-paquets.asc"
+# BFOS_RACINE : racine jetable des essais (scripts/tests/test_depot_bluefox.py),
+# vide dans l'image. KEY_DST est le chemin DANS l'image, ecrit tel quel dans le
+# .repo ; seuls les fichiers poses le prennent sous la racine.
+RACINE="${BFOS_RACINE:-}"
 KEY_DST="/etc/pki/rpm-gpg/RPM-GPG-KEY-bluefox-paquets"
-REPO_FILE="/etc/yum.repos.d/bluefox.repo"
+REPO_FILE="${RACINE}/etc/yum.repos.d/bluefox.repo"
 DEPOT_URL="https://nextcloud.bluefox.quebec/public.php/dav/files/pTRfqq6YeNSMfNB"
-SKEL_AUTOSTART="/etc/skel/.config/autostart/rclonefox.desktop"
+SKEL_AUTOSTART="${RACINE}/etc/skel/.config/autostart/rclonefox.desktop"
+# Seuls noms que le depot peut servir (includepkgs) : sans cette borne, il
+# pourrait livrer n'importe quel paquet (sudo, python3-pyqt6...) en version plus
+# haute, et rpm l'accepterait des qu'une cle du trousseau le signe. Un paquet
+# neuf publie dans le depot s'ajoute ICI avant de pouvoir etre installe.
+PAQUETS_DU_DEPOT="rclonefox panelicious jellyfox bluefox-sos"
 
 # Ancre de confiance epinglee. L'empreinte est celle que publie le LISEZMOI du
 # depot (« Blue Fox - paquets Linux ») ; recoupee le 2026-12-31 contre la copie
@@ -43,6 +52,10 @@ die() { echo "[bluefox-repo] ERREUR: $*" >&2; exit 1; }
 for P in "$@"; do
     case "$P" in
         *[!a-z0-9._+-]*|"") die "nom de paquet refuse : « ${P} »" ;;
+    esac
+    case " ${PAQUETS_DU_DEPOT} " in
+        *" ${P} "*) ;;
+        *) die "${P} n'est pas un paquet du depot Blue Fox (${PAQUETS_DU_DEPOT})" ;;
     esac
 done
 
@@ -77,8 +90,8 @@ else
 fi
 
 # --- 2. import ------------------------------------------------------------
-install -D -m 0644 "$KEY_SRC" "$KEY_DST"
-rpm --import "$KEY_DST"
+install -D -m 0644 "$KEY_SRC" "${RACINE}${KEY_DST}"
+rpm --import "${RACINE}${KEY_DST}"
 # rpm 6 nomme la cle d'apres l'empreinte COMPLETE, rpm 4/5 d'apres ses 8
 # derniers hex : on accepte les deux.
 rpm -q gpg-pubkey --qf '%{VERSION}\n' | grep -qiE "^(${KEY_FPR_LOWER}|${KEY_ID_LEGACY})\$" \
@@ -90,6 +103,7 @@ log "cle importee dans le trousseau rpm"
 # --- 3. depot durci -------------------------------------------------------
 # $releasever reste LITTERAL dans le fichier : dnf/rpm-ostree le resout, au
 # build comme sur le poste. Le depot porte fedora44 et fedora45.
+install -d "$(dirname "$REPO_FILE")"
 cat > "$REPO_FILE" <<EOF
 # Ecrit par files/scripts/setup-bluefox-repo.sh (Blue Fox OS).
 # Depot de paquets Blue Fox : rclonefox, panelicious, jellyfox, bluefox-sos.
@@ -102,8 +116,14 @@ type=rpm-md
 gpgcheck=1
 repo_gpgcheck=1
 gpgkey=file://${KEY_DST}
-# Depot injoignable = erreur franche, jamais une image amputee en silence.
-skip_if_unavailable=0
+includepkgs=${PAQUETS_DU_DEPOT}
+# Depot injoignable ou metadonnees refusees = depot SAUTE, pas la commande.
+# Avec 0, dnf5 sans reponse humaine (bluefox-refresh-md.service, chaque jour)
+# refuse d'importer la cle des metadonnees et TOUTE la commande echoue (code 1,
+# mesure le 2026-12-31 dans fedora:45). A la construction, l'echec reste franc :
+# la joignabilite est sondee ci-dessous, et un depot saute ne fournit aucun des
+# paquets demandes, que rpm-ostree refuse alors d'installer.
+skip_if_unavailable=1
 EOF
 log "ecrit ${REPO_FILE}"
 

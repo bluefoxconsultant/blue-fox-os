@@ -2,21 +2,23 @@
 
 Choix d'Olivier (2026-12-31) : le depot de paquets Blue Fox (rclonefox,
 panelicious, jellyfox, bluefox-sos) est un depot DE CONFIANCE dans les trois
-images ; rclonefox en vient desormais (plus de rebati maison depuis l'amont),
-et panelicious est installe d'office dans bf et bf-surface.
+images ; rclonefox en vient (plus de rebati maison depuis l'amont), et
+panelicious est installe d'office dans bf et bf-surface.
 
-Ce qui se defait en silence et que ces essais voient :
-- la cle epinglee changee sans recoupement, ou sautee par `*.asc` du .gitignore ;
-- un tenant qui perd un paquet, ou en gagne un qu'on n'a pas choisi ;
-- le script appele AVANT le module `files` (le demarrage automatique de
-  rclonefox poserait dans un /etc/skel ecrase ensuite) ;
-- le retour de l'etiquette de version maison, que plus rien ne renseigne
-  (BlueBuild publierait le litteral « ${BF_RCLONEFOX_VERSION} »).
+Le script est EXECUTE, pas relu : rpm, rpm-ostree et curl sont remplaces par
+des doublures dans un PATH jetable, et tout ce qu'il ecrit va sous une racine
+jetable (BFOS_RACINE). Les signatures lues par le controle sont de vraies
+valeurs %{OPENPGP}, capturees le 2026-12-31 dans fedora:45 : rclonefox 0.10.0
+du depot (signe par sa cle) et bash (signe par Fedora). La relecture adverse 1
+a montre qu'un essai qui cherche des chaines dans le script laisse passer
+`gpgcheck=0`, un `die` change en `log`, un digest jamais compare, un echec
+d'installation avale : chacun de ces mutants fait echouer un essai ci-dessous.
 
 Stdlib seulement (lane `test-wizard` de la CI).
 """
 
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -25,15 +27,20 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT = REPO / "files" / "scripts" / "setup-bluefox-repo.sh"
-CLE = REPO / "files" / "scripts" / "keys" / "bluefox-paquets.asc"
+SCRIPTS = REPO / "files" / "scripts"
+SCRIPT = SCRIPTS / "setup-bluefox-repo.sh"
+CLE = SCRIPTS / "keys" / "bluefox-paquets.asc"
 PUBLISH = REPO / "scripts" / "publish-image.sh"
+DONNEES = Path(__file__).resolve().parent / "donnees"
+SIG_DEPOT = (DONNEES / "openpgp-rclonefox-0.10.0.b64").read_text().strip()
+SIG_FEDORA = (DONNEES / "openpgp-bash-fedora45.b64").read_text().strip()
 
 # Recoupee le 2026-12-31 : LISEZMOI du depot, copie servie, copie de la machine
 # de publication, signature de rpm/fedora45/repodata/repomd.xml. Dupliquee ici
 # a dessein : changer la constante du script sans refaire ce recoupement casse
 # cet essai.
 EMPREINTE = "546C47E96057A946068211C8FA8DE51B53A837AD"
+DU_DEPOT = ["rclonefox", "panelicious", "jellyfox", "bluefox-sos"]
 
 PAQUETS = {
     "bf": ["rclonefox", "panelicious"],
@@ -41,6 +48,182 @@ PAQUETS = {
     "factice": ["rclonefox"],
 }
 
+DEPOT_ATTENDU = {
+    "name": "Blue Fox - paquets Linux",
+    "baseurl": "https://nextcloud.bluefox.quebec/public.php/dav/files/"
+               "pTRfqq6YeNSMfNB/rpm/fedora$releasever/",
+    "enabled": "1",
+    "type": "rpm-md",
+    "gpgcheck": "1",
+    "repo_gpgcheck": "1",
+    "gpgkey": "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-bluefox-paquets",
+    "includepkgs": " ".join(DU_DEPOT),
+    "skip_if_unavailable": "1",
+}
+
+AUTOSTART = """[Desktop Entry]
+Type=Application
+Name=rclonefox
+Comment=Upload queue monitor for rclone mounts
+Exec=rclonefox --tray
+Icon=io.github.bluefoxconsultant.rclonefox
+X-KDE-autostart-phase=2
+"""
+
+# --- doublures ----------------------------------------------------------------
+
+RPM = r"""#!/bin/bash
+# Doublure de rpm : juste ce que setup-bluefox-repo.sh appelle.
+echo "rpm $*" >> "$TRACE"
+if [ "$1" = "--import" ]; then exit 0; fi
+if [ "$1" = "-E" ]; then echo 45; exit 0; fi
+if [ "$1" = "-q" ] && [ "$2" = "gpg-pubkey" ]; then echo "$STUB_TROUSSEAU"; exit 0; fi
+if [ "$1" = "-q" ] && [ "$2" = "--qf" ]; then
+    P="$4"
+    case "$3" in
+        %{OPENPGP}) V="STUB_SIG_${P//-/_}"; printf '%s' "${!V-$SIG_DEPOT}"; exit 0 ;;
+        *) echo "$P 1.0-1.fc45"; exit 0 ;;
+    esac
+fi
+if [ "$1" = "-q" ]; then
+    case " $STUB_ABSENTS " in *" $2 "*) exit 1 ;; esac
+    exit 0
+fi
+echo "doublure rpm : appel inattendu : $*" >&2; exit 99
+"""
+
+RPM_OSTREE = """#!/bin/bash
+echo "rpm-ostree $*" >> "$TRACE"
+exit "${STUB_OSTREE_RC:-0}"
+"""
+
+CURL = """#!/bin/bash
+echo "curl $*" >> "$TRACE"
+exit "${STUB_CURL_RC:-0}"
+"""
+
+
+def _doublures(tmp_path: Path) -> Path:
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    for nom, corps in (("rpm", RPM), ("rpm-ostree", RPM_OSTREE), ("curl", CURL)):
+        f = bin_ / nom
+        f.write_text(corps)
+        f.chmod(0o755)
+    return bin_
+
+
+def _jouer(tmp_path: Path, *paquets: str, script: Path = SCRIPT, **env_en_plus):
+    racine = tmp_path / "racine"
+    racine.mkdir(exist_ok=True)
+    trace = tmp_path / "trace"
+    trace.touch()
+    env = dict(os.environ)
+    env.update({
+        "PATH": f"{_doublures(tmp_path) if not (tmp_path / 'bin').exists() else tmp_path / 'bin'}:{os.environ['PATH']}",
+        "BFOS_RACINE": str(racine),
+        "TRACE": str(trace),
+        "SIG_DEPOT": SIG_DEPOT,
+        "STUB_TROUSSEAU": EMPREINTE.lower(),
+        "STUB_ABSENTS": "",
+        "GNUPGHOME": str(tmp_path / "gnupg-inutilise"),
+    })
+    env.update(env_en_plus)
+    p = subprocess.run(["bash", str(script), *paquets], capture_output=True, text=True,
+                       timeout=60, env=env, cwd=tmp_path)
+    return p, racine, trace.read_text()
+
+
+def _depot(racine: Path) -> dict:
+    texte = (racine / "etc/yum.repos.d/bluefox.repo").read_text()
+    lignes = [l for l in texte.splitlines() if l and not l.startswith("#")]
+    assert lignes[0] == "[bluefox]"
+    paires = [l.split("=", 1) for l in lignes[1:]]
+    cles = [k for k, _ in paires]
+    assert len(cles) == len(set(cles)), f"cle repetee dans le .repo : {cles}"
+    return dict(paires)
+
+
+# --- execution reelle du script -----------------------------------------------
+
+def test_installation_saine(tmp_path):
+    p, racine, trace = _jouer(tmp_path, "rclonefox", "panelicious")
+    assert p.returncode == 0, p.stderr
+    assert _depot(racine) == DEPOT_ATTENDU
+    assert "rpm-ostree install rclonefox panelicious\n" in trace
+    assert (racine / "etc/skel/.config/autostart/rclonefox.desktop").read_text() == AUTOSTART
+    assert (racine / "etc/pki/rpm-gpg/RPM-GPG-KEY-bluefox-paquets").read_bytes() == CLE.read_bytes()
+    assert p.stdout.count("signe par la cle du depot") == 2
+
+
+def test_paquet_signe_par_une_autre_cle_refuse(tmp_path):
+    p, _, _ = _jouer(tmp_path, "rclonefox", "panelicious", STUB_SIG_panelicious=SIG_FEDORA)
+    assert p.returncode != 0
+    assert "panelicious n'est pas signe par la cle du depot" in p.stderr
+
+
+@pytest.mark.parametrize("sig", ["", "(none)"])
+def test_paquet_sans_signature_refuse(tmp_path, sig):
+    p, _, _ = _jouer(tmp_path, "rclonefox", STUB_SIG_rclonefox=sig)
+    assert p.returncode != 0 and "rclonefox" in p.stderr
+
+
+def test_echec_de_rpm_ostree_fait_echouer(tmp_path):
+    p, racine, _ = _jouer(tmp_path, "rclonefox", STUB_OSTREE_RC="1")
+    assert p.returncode != 0
+    assert not (racine / "etc/skel/.config/autostart/rclonefox.desktop").exists()
+
+
+def test_paquet_absent_apres_installation_refuse(tmp_path):
+    p, _, _ = _jouer(tmp_path, "rclonefox", "panelicious", STUB_ABSENTS="panelicious")
+    assert p.returncode != 0 and "panelicious absent" in p.stderr
+
+
+def test_depot_injoignable_refuse_avant_d_installer(tmp_path):
+    p, _, trace = _jouer(tmp_path, "rclonefox", STUB_CURL_RC="22")
+    assert p.returncode != 0 and "injoignable" in p.stderr
+    assert "rpm-ostree" not in trace
+
+
+def test_cle_non_importee_refuse(tmp_path):
+    p, _, trace = _jouer(tmp_path, "rclonefox", STUB_TROUSSEAU="87defa4ab94a99a4c8c3112556c464baac421453")
+    assert p.returncode != 0 and "trousseau" in p.stderr
+    assert "rpm-ostree" not in trace
+
+
+@pytest.mark.parametrize("alteration", [b" ", b"\n", b"x"])
+def test_cle_alteree_refusee_par_le_digest(tmp_path, alteration):
+    """Un octet ajoute ne change pas l'empreinte que gpg lit : seul le digest
+    voit ce cas, et il doit arreter le script avant tout import."""
+    copie = tmp_path / "scripts"
+    shutil.copytree(SCRIPTS, copie)
+    (copie / "keys" / "bluefox-paquets.asc").write_bytes(CLE.read_bytes() + alteration)
+    p, _, trace = _jouer(tmp_path, "rclonefox", script=copie / SCRIPT.name)
+    assert p.returncode != 0 and "digest de la cle inattendu" in p.stderr
+    assert "--import" not in trace
+
+
+def test_sans_rclonefox_pas_de_demarrage_automatique(tmp_path):
+    p, racine, _ = _jouer(tmp_path, "panelicious")
+    assert p.returncode == 0, p.stderr
+    assert not (racine / "etc/skel/.config/autostart/rclonefox.desktop").exists()
+
+
+@pytest.mark.parametrize("nom", ["", "rclonefox;rm", "../x", "Rclonefox", "a b", "sudo", "rclone"])
+def test_noms_refuses_avant_tout_geste(tmp_path, nom):
+    p, racine, trace = _jouer(tmp_path, "rclonefox", nom)
+    assert p.returncode != 0 and "refuse" in p.stderr or "pas un paquet du depot" in p.stderr
+    assert p.returncode != 0
+    assert trace == "" and not any(racine.iterdir())
+
+
+def test_sans_paquet_refuse(tmp_path):
+    p, racine, trace = _jouer(tmp_path)
+    assert p.returncode != 0 and "aucun paquet" in p.stderr
+    assert trace == ""
+
+
+# --- cle, recettes, publication -----------------------------------------------
 
 def _var(nom: str) -> str:
     m = re.search(rf'^{nom}="([^"]+)"', SCRIPT.read_text(), re.MULTILINE)
@@ -59,6 +242,7 @@ def test_cle_epinglee_et_suivie_par_git():
     assert CLE.read_text().startswith("-----BEGIN PGP PUBLIC KEY BLOCK-----")
     assert hashlib.sha256(CLE.read_bytes()).hexdigest() == _var("KEY_SHA256")
     assert _var("KEY_FPR") == EMPREINTE
+    assert _var("PAQUETS_DU_DEPOT").split() == DU_DEPOT
     if shutil.which("git") and (REPO / ".git").exists():
         r = subprocess.run(["git", "-C", str(REPO), "check-ignore", "-q", str(CLE)])
         assert r.returncode == 1, ".gitignore (*.asc) saute la cle : ajouter la negation"
@@ -95,47 +279,19 @@ def test_plus_d_etiquette_de_version_maison(slug):
     assert "install-rclonefox-rpm.sh" not in texte
 
 
-def test_publication_ne_rebatit_plus_rclonefox():
+def test_pas_de_demarrage_xdg():
+    """Une entree /etc/xdg/autostart lancerait rclonefox sans que la case soit
+    cochee, et la decocher ne l'arreterait pas."""
+    assert not (REPO / "files/etc/xdg/autostart/rclonefox.desktop").exists()
+    code = [l for l in SCRIPT.read_text().splitlines() if not l.lstrip().startswith("#")]
+    assert not any("xdg/autostart" in l for l in code)
+
+
+def test_publication_ne_rebatit_plus_rclonefox_et_vide_son_staging():
     code = PUBLISH.read_text()
     assert "build-rclonefox-rpm" not in code and "RCLONEFOX" not in code
     assert not (REPO / "scripts" / "build-rclonefox-rpm.sh").exists()
-
-
-def test_depot_durci():
-    code = SCRIPT.read_text()
-    corps = code[code.index('cat > "$REPO_FILE" <<EOF'):]
-    corps = corps[:corps.index("\nEOF\n")]
-    for ligne in ("gpgcheck=1", "repo_gpgcheck=1", "gpgkey=file://${KEY_DST}",
-                  "skip_if_unavailable=0", r"fedora\$releasever/"):
-        assert ligne in corps, ligne
-    assert "gpgkey=http" not in corps
-
-
-def test_signature_du_paquet_installe_controlee():
-    """gpgcheck=1 ne suffit pas a lui seul : le script relit l'empreinte de
-    l'emetteur dans la signature de CHAQUE paquet installe."""
-    code = SCRIPT.read_text()
-    install = code.index('rpm-ostree install "$@"')
-    controle = code.index("%{OPENPGP}")
-    assert install < controle
-    assert '*"$KEY_FPR_LOWER"*) ;;' in code
-
-
-def test_demarrage_auto_par_skel_pas_par_xdg():
-    code = SCRIPT.read_text()
-    assert 'SKEL_AUTOSTART="/etc/skel/.config/autostart/rclonefox.desktop"' in code
-    assert "Exec=rclonefox --tray" in code
-    assert "xdg/autostart\n" not in code and "/etc/xdg/autostart/" not in code
-
-
-@pytest.mark.parametrize("nom", ["", "rclonefox;rm", "../x", "Rclonefox", "a b"])
-def test_noms_de_paquet_refuses(tmp_path, nom):
-    r = subprocess.run(["bash", str(SCRIPT), nom], capture_output=True, text=True,
-                       timeout=30, cwd=tmp_path)
-    assert r.returncode != 0 and "refuse" in r.stderr
-
-
-def test_sans_paquet_refuse(tmp_path):
-    r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True,
-                       timeout=30, cwd=tmp_path)
-    assert r.returncode != 0 and "aucun paquet" in r.stderr
+    # Un rclonefox.rpm laisse par l'ancienne etape 2c (ignore par git) partirait
+    # sinon dans chaque image : l'etape 2 le retire avant bluebuild.
+    assert re.search(r'^rm -f "\$\{RPM_STAGING\}"/rclonefox\*\.rpm$', code, re.MULTILINE)
+    assert code.index('"${RPM_STAGING}"/rclonefox*.rpm') < code.index('log "3/7')

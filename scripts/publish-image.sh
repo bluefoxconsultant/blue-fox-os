@@ -271,6 +271,11 @@ log "2/7 stage du RPM dans files/usr/share/bluefox/rpm-staging/"
 RPM_STAGING="${WORKDIR}/files/usr/share/bluefox/rpm-staging"
 mkdir -p "$RPM_STAGING"
 rm -f "${RPM_STAGING}"/bluefox-welcome*.rpm
+# rclonefox vient du depot de paquets Blue Fox depuis le 2026-12-31 : plus rien
+# ne le stage ni ne le retire de l'image. Un rclonefox.rpm laisse ici par
+# l'ancienne etape 2c (ignore par git, donc invisible au controle d'arbre
+# propre) partirait sinon, inerte, dans chaque image.
+rm -f "${RPM_STAGING}"/rclonefox*.rpm
 RPM_SRC="$(find "${WORKDIR}/welcome/build/RPMS/noarch" -name 'bluefox-welcome-*.noarch.rpm' -print -quit)"
 [ -n "$RPM_SRC" ] || die "RPM introuvable apres build-welcome-rpm.sh"
 cp "$RPM_SRC" "${RPM_STAGING}/bluefox-welcome.noarch.rpm"
